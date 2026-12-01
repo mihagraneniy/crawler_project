@@ -88,4 +88,6 @@ class AsyncCrawler():
 
     
     async def close(self):
-        return self.session.close()
+        if self.session and not self.session.closed():    
+            await self.session.close()
+            logger.info("HTTP - сессия закрыта")
