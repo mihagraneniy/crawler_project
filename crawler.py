@@ -2,14 +2,14 @@
 import asyncio
 import aiohttp
 import logging
-import time
 from typing import Optional
 
 
 # Настройка логирования
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s"
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S"
 )
 
 logger = logging.getLogger(__name__)
@@ -31,21 +31,27 @@ class AsyncCrawler():
     DEFAULT_TIMEOUT = 15
 
     def __init__(self, max_concurrent: int = 10):
+        
+        if max_concurrent < 1:
+            raise ValueError("max_concurrent должен быть больше 0")
+        
         self.max_concurrent = max_concurrent
         self.semaphore = asyncio.Semaphore(max_concurrent)
-        self.session = None
+        self.session: Optional[aiohttp.ClientSession] = None
         self.timeout = aiohttp.ClientTimeout(
             total= AsyncCrawler.TIMEOUTS.get('total', AsyncCrawler.DEFAULT_TIMEOUT), 
             connect= AsyncCrawler.TIMEOUTS.get('connect', AsyncCrawler.DEFAULT_TIMEOUT), 
             sock_read=AsyncCrawler.TIMEOUTS.get('sock_read', AsyncCrawler.DEFAULT_TIMEOUT)
             )
 
-    async def _get_session(self):
+    async def _get_session(self) -> aiohttp.ClientSession:
         if self.session is None or self.session.closed:
+            logger.info("Создаем HTTP-Коннектор")
             connector = aiohttp.TCPConnector(
                 limit=self.max_concurrent
             )
-
+            
+            logger.info("Создаем HTTP-Сессию")
             self.session = aiohttp.ClientSession(
                 timeout=self.timeout,
                 connector=connector
@@ -58,8 +64,9 @@ class AsyncCrawler():
         async with self.semaphore:
             try:
                 session = await self._get_session()
+                logger.info("Начало загрузки: %s", url)
+
                 async with session.get(url) as response:
-                    logger.info("Начало загрузки: %s", url)
                     response.raise_for_status()
                     content = await response.text()
                     logger.info("Успешно загружено: %s", url)
@@ -87,7 +94,7 @@ class AsyncCrawler():
         return dict(zip(urls, result))
 
     
-    async def close(self):
-        if self.session and not self.session.closed():    
+    async def close(self) -> None:
+        if self.session and not self.session.closed:    
             await self.session.close()
             logger.info("HTTP - сессия закрыта")
