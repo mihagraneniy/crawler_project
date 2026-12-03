@@ -339,3 +339,23 @@ async def test_fetch_and_parse(crawler, rich_url):
 @pytest.mark.asyncio
 async def test_fetch_and_parse_failed_page(crawler, base_url):
     assert await crawler.fetch_and_parse(f"{base_url}/error") == {}
+
+
+# ---------- лимит на домен (день 3, шаг 3) ----------
+
+
+def test_per_domain_defaults_to_max_concurrent():
+    """Без per_domain поведение как у одиночного семафора: к одному хосту можно max_concurrent запросов."""
+    crawler = AsyncCrawler(max_concurrent=5)
+    assert crawler.per_domain == 5
+    assert crawler.semaphore_manager.per_domain == 5
+
+
+def test_per_domain_passed_to_manager():
+    crawler = AsyncCrawler(max_concurrent=5, per_domain=2)
+    assert crawler.semaphore_manager.per_domain == 2
+
+
+def test_invalid_per_domain():
+    with pytest.raises(ValueError, match="per_domain"):
+        AsyncCrawler(max_concurrent=5, per_domain=0)

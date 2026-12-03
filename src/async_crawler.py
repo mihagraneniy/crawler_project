@@ -43,11 +43,27 @@ class AsyncCrawler:
         "sock_read": 15,
     }
 
-    def __init__(self, max_concurrent: int = 10, headers: Optional[dict] = None , per_domain: int = 2):
+    def __init__(
+        self,
+        max_concurrent: int = 10,
+        headers: Optional[dict] = None,
+        per_domain: Optional[int] = None,
+    ):
+        """
+        :param max_concurrent: сколько запросов всего выполняется одновременно
+        :param headers:        HTTP-заголовки для всех запросов
+        :param per_domain:     сколько запросов одновременно к одному домену;
+                               по умолчанию = max_concurrent (лимит на домен не действует)
+        """
         if max_concurrent < 1:
             raise ValueError("max_concurrent должен быть больше 0")
+        if per_domain is None:
+            per_domain = max_concurrent
+        if per_domain < 1:
+            raise ValueError("per_domain должен быть больше 0")
 
         self.max_concurrent = max_concurrent
+        self.per_domain = per_domain
         self.headers = dict(headers or {})
         self.semaphore_manager = SemaphoreManager(max_concurrent=max_concurrent, per_domain=per_domain)
         self.session: Optional[aiohttp.ClientSession] = None

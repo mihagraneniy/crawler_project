@@ -172,3 +172,9 @@ async def test_domain_semaphores_created_lazily():
             pass
 
     assert set(manager.domain_semaphores) == {"example.com", "other.org"}
+
+
+@pytest.mark.parametrize(("max_concurrent", "per_domain"), [(0, 1), (1, 0)])
+def test_invalid_limits(max_concurrent, per_domain):
+    with pytest.raises(ValueError, match="больше 0"):
+        SemaphoreManager(max_concurrent=max_concurrent, per_domain=per_domain)

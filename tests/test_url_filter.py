@@ -5,7 +5,7 @@ import re
 import pytest
 
 from html_parser import HTMLParser
-from url_filter import UrlFilter
+from url_filter import UrlFilter, get_domain
 
 START = "https://example.com/"
 SAME = {"same_domain_only": True}
@@ -121,3 +121,24 @@ def test_fragment_removed_by_normalize_before_filter():
     url = HTMLParser.normalize_url("doc.pdf#page=2", START)
     assert url == "https://example.com/doc.pdf"
     assert f.allows(url) is False
+
+
+# ---------- get_domain ----------
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("https://example.com/page", "example.com"),
+        ("https://Example.COM/", "example.com"),
+        ("https://www.example.com/", "example.com"),
+        ("https://user@example.com:8080/", "example.com"),
+        ("https://example.com./", "example.com"),
+        ("https://news.example.com/", "news.example.com"),
+        ("https://[::1", ""),
+        ("mailto:a@example.com", ""),
+        ("", ""),
+    ],
+)
+def test_get_domain(url, expected):
+    assert get_domain(url) == expected

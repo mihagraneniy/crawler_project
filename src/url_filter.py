@@ -6,17 +6,23 @@ import re
 from collections.abc import Iterable
 from urllib.parse import urlsplit
 
-def domain(url: str) -> str:
-    """Домен URL в нижнем регистре, без порта. Здесь же решается вопрос с www."""
-    try: 
-        domain = urlsplit(url).hostname
+
+def get_domain(url: str) -> str:
+    """Домен URL: нижний регистр, без порта и userinfo, без `www.` и точки в конце.
+
+    `www.site.ru` и `site.ru` — один домен; другие поддомены (`news.site.ru`) — разные.
+    Для битого URL или URL без хоста возвращает "".
+    """
+    try:
+        host = urlsplit(url).hostname
     except ValueError:
         return ""
-    if not domain:
+    if not host:
         return ""
-    if domain.startswith("www."):
-        domain = domain[4:]
-    return domain.rstrip(".")
+    if host.startswith("www."):
+        host = host[4:]
+    return host.rstrip(".")
+
 
 class UrlFilter:
     """Решает, можно ли ставить URL в очередь.
@@ -29,7 +35,8 @@ class UrlFilter:
       5. иначе → можно.
 
     Шаблоны — регулярные выражения, ищутся через re.search по всему URL.
-    www.: www.site.ru и site.ru — один домен 
+    Домены сравниваются через get_domain: `www.` отрезается, поддомены считаются другими доменами.
+    При same_domain_only без стартовых URL фильтр отклоняет всё — добавьте их через add_start_url.
     """
 
     ALLOWED_SCHEMES = frozenset({"http", "https"})
@@ -42,23 +49,25 @@ class UrlFilter:
         exclude_patterns: Iterable[str] = (),
     ) -> None:
         self.same_domain_only = same_domain_only
-        # скомпилировать шаблоны один раз -> list[re.Pattern[str]]
-        self._include: list[re.Pattern[str]] = [re.compile(inc_pattern) for inc_pattern in include_patterns]
-        self._exclude: list[re.Pattern[str]] = [re.compile(exc_pattern) for exc_pattern in exclude_patterns]
+        # шаблоны компилируются один раз
+        self._include: list[re.Pattern[str]] = [re.compile(p) for p in include_patterns]
+        self._exclude: list[re.Pattern[str]] = [re.compile(p) for p in exclude_patterns]
         self._allowed_domains: set[str] = set()
         for url in start_urls:
             self.add_start_url(url)
+
     # ---------- публичное API ----------
 
     def allows(self, url: str) -> bool:
-        """True, если URL можно ставить в очередь."""
-        """Пускать ли URL в очередь."""
+        """True, если URL можно ставить в очередь.
 
+        Ожидает URL, уже нормализованный HTMLParser.normalize_url (абсолютный, без #fragment).
+        """
         # 1. схема
         try:
             scheme = urlsplit(url).scheme.lower()
         except ValueError:
-            return False                 # битый URL (например, незакрытый IPv6)
+            return False  # битый URL (например, незакрытый IPv6)
         if scheme not in self.ALLOWED_SCHEMES:
             return False
 
@@ -67,20 +76,23 @@ class UrlFilter:
             return False
 
         # 3. same_domain_only
-        if self.same_domain_only and domain(url) not in self._allowed_domains:
+        if self.same_domain_only and get_domain(url) not in self._allowed_domains:
             return False
 
         # 4. include
-        if self._include and not self._matches_any(self._include, url):
+        if self._include and not self._matches_any(self._include, url):  # noqa: SIM103 — шаги читаются по порядку
             return False
 
         return True
 
     def add_start_url(self, url: str) -> None:
-        """Добавить домен стартового URL в разрешённые (если стартовые URL приходят позже конструктора)."""
-        domain = domain(url)
-        if domain: self._allowed_domains.add(domain)
+        """Добавить домен стартового URL в разрешённые (можно и после конструктора)."""
+        domain = get_domain(url)
+        if domain:
+            self._allowed_domains.add(domain)
 
-    # ---------- вспомогательное ----------    
-    def _matches_any(self, patterns: list[re.Pattern[str]], url: str) -> bool:
+    # ---------- вспомогательное ----------
+
+    @staticmethod
+    def _matches_any(patterns: list[re.Pattern[str]], url: str) -> bool:
         return any(pattern.search(url) for pattern in patterns)
