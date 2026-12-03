@@ -7,6 +7,7 @@ from typing import Optional
 import aiohttp
 
 from html_parser import HTMLParser
+from semaphore_manager import SemaphoreManager
 
 # Настройка вывода логов (logging.basicConfig) делается в точке запуска — в demo-скриптах
 logger = logging.getLogger(__name__)
@@ -48,7 +49,7 @@ class AsyncCrawler:
 
         self.max_concurrent = max_concurrent
         self.headers = dict(headers or {})
-        self.semaphore = asyncio.Semaphore(max_concurrent)
+        self.semaphore_manager = SemaphoreManager(max_concurrent=max_concurrent, per_domain=2)
         self.session: Optional[aiohttp.ClientSession] = None
         self.timeout = aiohttp.ClientTimeout(**self.TIMEOUTS)
         self.parser = HTMLParser()
@@ -70,7 +71,7 @@ class AsyncCrawler:
 
     async def fetch(self, url: str) -> FetchResult:
         """Загружает страницу и возвращает подробный результат. Исключения наружу не выбрасывает."""
-        async with self.semaphore:
+        async with self.semaphore_manager.acquire(url):
             started = time.perf_counter()
             result = FetchResult(url=url)
             try:

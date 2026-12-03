@@ -67,13 +67,13 @@ class UrlFilter:
 
     def add_start_url(self, url: str) -> None:
         """Добавить домен стартового URL в разрешённые (если стартовые URL приходят позже конструктора)."""
-        domain = self._domain(url)
+        domain = self.domain(url)
         if domain: self._allowed_domains.add(domain)
 
     # ---------- вспомогательное ----------
 
     @staticmethod
-    def _domain(url: str) -> str:
+    def domain(url: str) -> str:
         """Домен URL в нижнем регистре, без порта. Здесь же решается вопрос с www."""
         try: 
             domain = urlsplit(url).hostname
