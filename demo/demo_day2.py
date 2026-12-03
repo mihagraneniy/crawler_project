@@ -1,7 +1,4 @@
 """День 2: загрузка и парсинг нескольких страниц со статистикой.
-
-    pip install -e ".[dev]"   (один раз)
-    python demo/demo_day2.py
 """
 import asyncio
 import json
