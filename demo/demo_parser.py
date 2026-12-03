@@ -1,6 +1,6 @@
 import asyncio
 
-from parser import HTMLParser
+from html_parser import HTMLParser
 
 
 async def main():
@@ -27,4 +27,6 @@ async def main():
 
     print(result)
 
-asyncio.run(main())
+
+if __name__ == "__main__":
+    asyncio.run(main())

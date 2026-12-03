@@ -1,0 +1,147 @@
+import asyncio
+import logging
+import time
+from dataclasses import dataclass
+from typing import Optional
+
+import aiohttp
+
+from html_parser import HTMLParser
+
+# Настройка вывода логов (logging.basicConfig) делается в точке запуска — в demo-скриптах,
+# а не здесь: библиотечный модуль не должен менять настройки логирования приложения.
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class FetchResult:
+    """Результат загрузки одной страницы"""
+
+    url: str
+    content: str = ""
+    status: Optional[int] = None  # HTTP-статус; None, если ответа не было (таймаут, сеть)
+    error: Optional[str] = None  # тип и текст ошибки; None при успехе
+    elapsed: float = 0.0  # секунды
+
+    @property
+    def ok(self) -> bool:
+        return self.error is None
+
+
+class AsyncCrawler:
+    """
+    Асинхронный краулер.
+
+    Args:
+        max_concurrent: Максимальное количество одновременных запросов.
+        headers: Заголовки по умолчанию для всех запросов (например, User-Agent).
+    """
+
+    TIMEOUTS = {
+        "total": 30,
+        "connect": 10,
+        "sock_read": 15,
+    }
+
+    def __init__(self, max_concurrent: int = 10, headers: Optional[dict] = None):
+        if max_concurrent < 1:
+            raise ValueError("max_concurrent должен быть больше 0")
+
+        self.max_concurrent = max_concurrent
+        self.headers = dict(headers or {})
+        self.semaphore = asyncio.Semaphore(max_concurrent)
+        self.session: Optional[aiohttp.ClientSession] = None
+        self.timeout = aiohttp.ClientTimeout(**self.TIMEOUTS)
+        self.parser = HTMLParser()
+
+    async def _get_session(self) -> aiohttp.ClientSession:
+        if self.session is None or self.session.closed:
+            logger.info("Создаем HTTP-сессию (пул до %s соединений)", self.max_concurrent)
+            connector = aiohttp.TCPConnector(limit=self.max_concurrent)
+            self.session = aiohttp.ClientSession(
+                timeout=self.timeout,
+                headers=self.headers,
+                connector=connector,
+            )
+        return self.session
+
+    # ------------------------------------------------------------------ #
+    # Загрузка
+    # ------------------------------------------------------------------ #
+
+    async def fetch(self, url: str) -> FetchResult:
+        """Загружает страницу и возвращает подробный результат. Исключения наружу не выбрасывает."""
+        async with self.semaphore:
+            started = time.perf_counter()
+            result = FetchResult(url=url)
+            try:
+                session = await self._get_session()
+                logger.info("Начало загрузки: %s", url)
+                # timeout передаём в запрос, чтобы изменение self.timeout действовало и на открытую сессию
+                async with session.get(url, timeout=self.timeout) as response:
+                    result.status = response.status
+                    response.raise_for_status()
+                    result.content = await response.text()
+                    logger.info("Успешно загружено: %s (статус %s)", url, response.status)
+
+            except aiohttp.ClientResponseError as error:
+                result.error = f"HTTP {error.status}"
+                logger.warning("HTTP ошибка для %s: статус %s", url, error.status)
+            except asyncio.TimeoutError:
+                result.error = "Timeout"
+                logger.warning("Таймаут при загрузке %s", url)
+            except aiohttp.ClientError as error:
+                result.error = f"{type(error).__name__}: {error}"
+                logger.warning("Сетевая ошибка для %s: %s: %s", url, type(error).__name__, error)
+            except Exception as error:  # например, не удалось декодировать ответ
+                result.error = f"{type(error).__name__}: {error}"
+                logger.error("Непредвиденная ошибка для %s: %s: %s", url, type(error).__name__, error)
+            finally:
+                result.elapsed = time.perf_counter() - started
+
+            if not result.ok:
+                result.content = ""
+            return result
+
+    async def fetch_url(self, url: str) -> str:
+        """Загружает страницу; при любой ошибке возвращает пустую строку."""
+        return (await self.fetch(url)).content
+
+    async def fetch_all(self, urls: list[str]) -> dict[str, FetchResult]:
+        """Параллельно загружает список URL с подробными результатами."""
+        results = await asyncio.gather(*(self.fetch(url) for url in urls))
+        return dict(zip(urls, results))
+
+    async def fetch_urls(self, urls: list[str]) -> dict[str, str]:
+        """Параллельно загружает список URL: {url: html}, пустая строка при ошибке."""
+        return {url: result.content for url, result in (await self.fetch_all(urls)).items()}
+
+    async def close(self) -> None:
+        if self.session and not self.session.closed:
+            await self.session.close()
+            logger.info("HTTP-сессия закрыта")
+
+    # ------------------------------------------------------------------ #
+    # Загрузка + парсинг
+    # ------------------------------------------------------------------ #
+
+    async def fetch_and_parse(self, url: str) -> dict:
+        """
+        Загружает и парсит страницу.
+
+        :return: {"url", "title", "text", "links", "metadata", "images", "headings", "tables", "lists"}
+                 или {} если страницу не удалось загрузить
+        """
+        logger.info("Получение HTML и парсинг: %s", url)
+        html = await self.fetch_url(url)
+        if not html:
+            logger.warning("Страница не загружена, парсинг пропущен: %s", url)
+            return {}
+
+        result = await self.parser.parse_html(html, url)
+        if not result:
+            logger.warning("Не удалось распарсить страницу: %s", url)
+            return {}
+
+        logger.info("Успешно обработана страница: %s", url)
+        return result

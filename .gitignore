@@ -35,3 +35,8 @@ Thumbs.db
 
 # Результаты 
 output/
+
+# Отчёты CI / локальные
+reports/
+coverage.xml
+*.egg-info/

@@ -165,3 +165,177 @@ async def test_close(crawler, base_url):
     await crawler.close()
 
     assert crawler.session.closed
+
+# ---------- Дополнительные проверки (день 1–2) ----------
+
+import socket
+import time
+
+from async_crawler import FetchResult
+
+
+def _closed_port() -> int:
+    """Порт, на котором точно никто не слушает"""
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+@pytest_asyncio.fixture
+async def rich_url(unused_tcp_port_factory):
+    """Сервер с медленными страницами, битой кодировкой и HTML для парсинга."""
+    app = web.Application()
+
+    async def delay_handler(request):
+        await asyncio.sleep(0.2)
+        return web.Response(text="ok")
+
+    async def bad_encoding_handler(request):
+        return web.Response(body=b"\xff\xfe\xfa", content_type="text/html", charset="utf-8")
+
+    async def page_handler(request):
+        return web.Response(
+            text='<html><head><title>Тест</title></head><body><a href="/a">A</a></body></html>',
+            content_type="text/html",
+        )
+
+    app.router.add_get("/delay", delay_handler)
+    app.router.add_get("/bad-encoding", bad_encoding_handler)
+    app.router.add_get("/page", page_handler)
+
+    runner = web.AppRunner(app)
+    await runner.setup()
+    port = unused_tcp_port_factory()
+    await web.TCPSite(runner, "127.0.0.1", port).start()
+    yield f"http://127.0.0.1:{port}"
+    await runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_fetch_url_connection_refused(crawler):
+    """Несуществующий адрес: сетевая ошибка обрабатывается, программа не падает."""
+    result = await crawler.fetch_url(f"http://127.0.0.1:{_closed_port()}/")
+    assert result == ""
+
+
+@pytest.mark.asyncio
+async def test_fetch_url_invalid_url(crawler):
+    assert await crawler.fetch_url("not a url") == ""
+
+
+@pytest.mark.asyncio
+async def test_fetch_returns_details(crawler, base_url):
+    ok = await crawler.fetch(f"{base_url}/success")
+    assert isinstance(ok, FetchResult)
+    assert ok.ok and ok.status == 200 and ok.error is None
+    assert ok.content == "Hello, AsyncCrawler!"
+    assert ok.elapsed > 0
+
+    not_found = await crawler.fetch(f"{base_url}/error")
+    assert not not_found.ok
+    assert not_found.status == 404
+    assert not_found.error == "HTTP 404"
+    assert not_found.content == ""
+
+
+@pytest.mark.asyncio
+async def test_fetch_connection_error_details(crawler):
+    result = await crawler.fetch(f"http://127.0.0.1:{_closed_port()}/")
+    assert result.status is None
+    assert result.error.startswith("ClientConnectorError")
+
+
+@pytest.mark.asyncio
+async def test_fetch_timeout_details(crawler, base_url):
+    crawler.timeout = aiohttp.ClientTimeout(total=0.05)
+    result = await crawler.fetch(f"{base_url}/slow")
+    assert result.error == "Timeout"
+
+
+@pytest.mark.asyncio
+async def test_timeout_change_applies_to_open_session(crawler, base_url):
+    """Таймаут, изменённый после создания сессии, тоже действует."""
+    assert (await crawler.fetch(f"{base_url}/success")).ok
+    crawler.timeout = aiohttp.ClientTimeout(total=0.05)
+    assert (await crawler.fetch(f"{base_url}/slow")).error == "Timeout"
+
+
+@pytest.mark.asyncio
+async def test_unexpected_error_does_not_crash(crawler, rich_url):
+    """Битая кодировка ответа не роняет fetch_urls."""
+    results = await crawler.fetch_all([f"{rich_url}/bad-encoding", f"{rich_url}/page"])
+    bad, good = results.values()
+    assert not bad.ok and bad.error.startswith("UnicodeDecodeError")
+    assert good.ok
+
+
+@pytest.mark.asyncio
+async def test_fetch_all_and_fetch_urls(crawler, base_url):
+    urls = [f"{base_url}/success", f"{base_url}/error"]
+    detailed = await crawler.fetch_all(urls)
+    assert [r.ok for r in detailed.values()] == [True, False]
+    assert await crawler.fetch_urls(urls) == {urls[0]: "Hello, AsyncCrawler!", urls[1]: ""}
+
+
+@pytest.mark.asyncio
+async def test_parallel_faster_than_sequential(rich_url):
+    """5 запросов по 0.2 с: параллельно ≈0.2 с, последовательно ≈1 с."""
+    urls = [f"{rich_url}/delay"] * 5
+
+    sequential = AsyncCrawler(max_concurrent=1)
+    started = time.perf_counter()
+    try:
+        for url in urls:
+            await sequential.fetch_url(url)
+    finally:
+        await sequential.close()
+    sequential_time = time.perf_counter() - started
+
+    parallel = AsyncCrawler(max_concurrent=5)
+    started = time.perf_counter()
+    try:
+        await parallel.fetch_urls(urls)
+    finally:
+        await parallel.close()
+    parallel_time = time.perf_counter() - started
+
+    assert sequential_time >= 1.0
+    assert parallel_time < sequential_time / 2
+
+
+@pytest.mark.asyncio
+async def test_headers_are_sent(unused_tcp_port_factory):
+    seen = {}
+
+    async def handler(request):
+        seen["ua"] = request.headers.get("User-Agent")
+        return web.Response(text="ok")
+
+    app = web.Application()
+    app.router.add_get("/", handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    port = unused_tcp_port_factory()
+    await web.TCPSite(runner, "127.0.0.1", port).start()
+
+    crawler = AsyncCrawler(headers={"User-Agent": "TestBot/1.0"})
+    try:
+        await crawler.fetch_url(f"http://127.0.0.1:{port}/")
+    finally:
+        await crawler.close()
+        await runner.cleanup()
+    assert seen["ua"] == "TestBot/1.0"
+
+
+@pytest.mark.asyncio
+async def test_fetch_and_parse(crawler, rich_url):
+    result = await crawler.fetch_and_parse(f"{rich_url}/page")
+    assert result["url"] == f"{rich_url}/page"
+    assert result["title"] == "Тест"
+    assert result["links"] == [f"{rich_url}/a"]
+    assert {"text", "metadata", "images", "headings", "tables", "lists"} <= set(result)
+
+
+@pytest.mark.asyncio
+async def test_fetch_and_parse_failed_page(crawler, base_url):
+    assert await crawler.fetch_and_parse(f"{base_url}/error") == {}

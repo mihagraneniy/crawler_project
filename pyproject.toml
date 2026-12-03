@@ -1,0 +1,81 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "crawler-project"
+version = "0.1.0"
+description = "Асинхронный веб-краулер на aiohttp и построитель URL для mos-gorsud.ru"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "aiohttp>=3.9",
+    "aiofiles>=23.0",
+    "beautifulsoup4>=4.12",
+    "lxml>=5.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23",
+    "pytest-cov>=5.0",
+    "ruff>=0.6",
+    "mypy>=1.10",
+]
+
+# Код лежит в src/: модули async_crawler, html_parser и пакет mosgorsud
+[tool.setuptools]
+package-dir = { "" = "src" }
+py-modules = ["async_crawler", "html_parser"]
+packages = ["mosgorsud"]
+
+# ---------------------------------------------------------------- pytest
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]  # тесты работают и без pip install -e .
+asyncio_mode = "auto"
+addopts = "-ra"
+
+# ---------------------------------------------------------------- coverage
+[tool.coverage.run]
+source = ["src"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+skip_empty = true
+
+# ---------------------------------------------------------------- ruff (линтер + форматер)
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+src = ["src", "tests", "demo"]
+
+[tool.ruff.lint]
+select = [
+    "E", "W",  # pycodestyle
+    "F",       # pyflakes: неиспользуемые импорты, неопределённые имена
+    "I",       # isort: порядок импортов
+    "B",       # bugbear: типичные ошибки
+    "UP",      # pyupgrade: современный синтаксис
+    "SIM",     # упрощения
+    "ASYNC",   # ошибки в асинхронном коде (блокирующие вызовы и т.п.)
+    "PT",      # стиль pytest
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["E402"]  # импорты по ходу тестового файла
+
+[tool.ruff.format]
+quote-style = "double"
+
+# ---------------------------------------------------------------- mypy
+[tool.mypy]
+python_version = "3.11"
+mypy_path = "src"
+files = ["src"]
+ignore_missing_imports = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+check_untyped_defs = true
