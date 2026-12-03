@@ -12,8 +12,7 @@ src/                     код
     └── url_builder.py   MosGorsudUrlBuilder — URL поиска на mos-gorsud.ru
 demo/                    демонстрационные скрипты
 ├── demo_day1.py         последовательная и параллельная загрузка, статусы, время
-├── demo_day2.py         загрузка и парсинг страниц со статистикой
-└── demo_parser.py       парсинг битого HTML без сети
+└── demo_day2.py         загрузка и парсинг страниц со статистикой
 tests/                   pytest
 .github/                 CI (GitHub Actions)
 pyproject.toml           зависимости и настройки ruff, mypy, pytest, coverage
