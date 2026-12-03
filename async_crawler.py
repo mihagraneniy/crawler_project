@@ -3,6 +3,7 @@ import asyncio
 import aiohttp
 import logging
 from typing import Optional
+from parser import HTMLParser
 
 
 # Настройка логирования
@@ -43,6 +44,7 @@ class AsyncCrawler():
             connect= AsyncCrawler.TIMEOUTS.get('connect', AsyncCrawler.DEFAULT_TIMEOUT), 
             sock_read=AsyncCrawler.TIMEOUTS.get('sock_read', AsyncCrawler.DEFAULT_TIMEOUT)
             )
+        self.parser = HTMLParser()
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self.session is None or self.session.closed:
@@ -98,3 +100,20 @@ class AsyncCrawler():
         if self.session and not self.session.closed:    
             await self.session.close()
             logger.info("HTTP - сессия закрыта")
+
+    async def fetch_and_parse(self, url: str) -> dict:
+        logger.info("Получение HTML и парсинг: %s", url)
+        html = await self.fetch_url(url)
+        # Если HTML пустой, возвращаем пустой результат или обозначаем ошибку 
+        if not html:
+            logger.warning("Ошибка парсинга страницы: %s", url)
+            return {}
+        
+        result = await self.parser.parse_html(html, url)
+        
+        if not result:
+            logger.warning("Не удалось распарсить страницу: %s", url)
+            return {}
+        
+        logger.info("Успешно обработана страница: %s", url) 
+        return result
