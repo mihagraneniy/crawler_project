@@ -8,8 +8,7 @@ import aiohttp
 
 from html_parser import HTMLParser
 
-# Настройка вывода логов (logging.basicConfig) делается в точке запуска — в demo-скриптах,
-# а не здесь: библиотечный модуль не должен менять настройки логирования приложения.
+# Настройка вывода логов (logging.basicConfig) делается в точке запуска — в demo-скриптах
 logger = logging.getLogger(__name__)
 
 
