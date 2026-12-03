@@ -2,7 +2,7 @@ import asyncio
 from contextlib import asynccontextmanager
 from collections import defaultdict
 from urllib.parse import urlsplit
-from url_filter import UrlFilter
+from url_filter import domain
 
 
 class SemaphoreManager:
@@ -24,8 +24,7 @@ class SemaphoreManager:
         # Счётчики активных запросов по доменам
         self.active_by_domain = defaultdict(int)
 
-    def _get_domain_semaphore(self, url: str) -> asyncio.Semaphore:
-        domain = UrlFilter.domain(url)
+    def _get_domain_semaphore(self, domain: str) -> asyncio.Semaphore:
 
         if domain not in self.domain_semaphores:
             self.domain_semaphores[domain] =  asyncio.Semaphore(self.per_domain)
@@ -36,8 +35,8 @@ class SemaphoreManager:
     @asynccontextmanager
     async def acquire(self, url: str):
         
-        domain = UrlFilter.domain(url)
-        domain_semaphore = self._get_domain_semaphore(url)
+        domain = domain(url)
+        domain_semaphore = self._get_domain_semaphore(domain)
 
         async with domain_semaphore:
             async with self.global_semaphore:

@@ -43,13 +43,13 @@ class AsyncCrawler:
         "sock_read": 15,
     }
 
-    def __init__(self, max_concurrent: int = 10, headers: Optional[dict] = None):
+    def __init__(self, max_concurrent: int = 10, headers: Optional[dict] = None , per_domain: int = 2):
         if max_concurrent < 1:
             raise ValueError("max_concurrent должен быть больше 0")
 
         self.max_concurrent = max_concurrent
         self.headers = dict(headers or {})
-        self.semaphore_manager = SemaphoreManager(max_concurrent=max_concurrent, per_domain=2)
+        self.semaphore_manager = SemaphoreManager(max_concurrent=max_concurrent, per_domain=per_domain)
         self.session: Optional[aiohttp.ClientSession] = None
         self.timeout = aiohttp.ClientTimeout(**self.TIMEOUTS)
         self.parser = HTMLParser()

@@ -6,6 +6,17 @@ import re
 from collections.abc import Iterable
 from urllib.parse import urlsplit
 
+def domain(url: str) -> str:
+    """Домен URL в нижнем регистре, без порта. Здесь же решается вопрос с www."""
+    try: 
+        domain = urlsplit(url).hostname
+    except ValueError:
+        return ""
+    if not domain:
+        return ""
+    if domain.startswith("www."):
+        domain = domain[4:]
+    return domain.rstrip(".")
 
 class UrlFilter:
     """Решает, можно ли ставить URL в очередь.
@@ -56,7 +67,7 @@ class UrlFilter:
             return False
 
         # 3. same_domain_only
-        if self.same_domain_only and self._domain(url) not in self._allowed_domains:
+        if self.same_domain_only and domain(url) not in self._allowed_domains:
             return False
 
         # 4. include
@@ -67,23 +78,9 @@ class UrlFilter:
 
     def add_start_url(self, url: str) -> None:
         """Добавить домен стартового URL в разрешённые (если стартовые URL приходят позже конструктора)."""
-        domain = self.domain(url)
+        domain = domain(url)
         if domain: self._allowed_domains.add(domain)
 
-    # ---------- вспомогательное ----------
-
-    @staticmethod
-    def domain(url: str) -> str:
-        """Домен URL в нижнем регистре, без порта. Здесь же решается вопрос с www."""
-        try: 
-            domain = urlsplit(url).hostname
-        except ValueError:
-            return ""
-        if not domain:
-            return ""
-        if domain.startswith("www."):
-            domain = domain[4:]
-        return domain.rstrip(".")
-    
+    # ---------- вспомогательное ----------    
     def _matches_any(self, patterns: list[re.Pattern[str]], url: str) -> bool:
         return any(pattern.search(url) for pattern in patterns)
