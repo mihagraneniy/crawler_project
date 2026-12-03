@@ -51,10 +51,12 @@ class CrawlerQueue:
     # ---------- получение ----------
     def stop(self):
         self._stopped = True
-        self._wake
+        self._wake()
 
     def _may_proceed(self) -> bool:
-        return bool(self._heap) or not self._in_flight
+        return (bool(self._heap) 
+                or not self._in_flight 
+                or self._stopped)
 
     def _wake(self) -> None:
         loop = self._loop
@@ -89,7 +91,7 @@ class CrawlerQueue:
 
         async with self._cond:
             await self._cond.wait_for(self._may_proceed)
-            if self._stopped or not self._heap:
+            if not self._heap:
                 return None
             
             _, _, url = heapq.heappop(self._heap)
