@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import asyncio
+import asyncio, heapq
 from typing import Optional
 
 
@@ -15,9 +15,17 @@ class CrawlerQueue:
    
     # ---------- инициализация ----------
     def __init__(self) -> None:
-        self._queue: asyncio.PriorityQueue[tuple[int, int, str]] = asyncio.PriorityQueue()
+        # куча
+        self._heap: list[tuple[int, int, str]] = []
         self._seq: int = 0
+        self._cond = asyncio.Condition()
 
+        #синхронизация воркеров
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._notify_tasks: set[asyncio.Task] = set()
+        self._stopped = False
+        
+        # состояние
         self._queued: set[str] = set()
         self._in_flight: set[str] = set()
         self._processed: set[str] = set()
@@ -34,23 +42,61 @@ class CrawlerQueue:
         if url in self._queued or url in self._in_flight or url in self._processed:
             return False
 
+        heapq.heappush(self._heap, (-priority, self._seq, url))
         self._seq += 1
-        self._queue.put_nowait((-priority, self._seq, url))
         self._queued.add(url)
+        self._wake()
         return True
 
     # ---------- получение ----------
+    def stop(self):
+        self._stopped = True
+        self._wake
+
+    def _may_proceed(self) -> bool:
+        return bool(self._heap) or not self._in_flight
+
+    def _wake(self) -> None:
+        loop = self._loop
+        if loop is None:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return                       # петли нет — будить некого
+            self._loop = loop
+        loop.call_soon_threadsafe(self._schedule_notify)
+
+
+    def _schedule_notify(self) -> None:
+        task = asyncio.ensure_future(self._notify())
+        self._notify_tasks.add(task)
+        task.add_done_callback(self._notify_tasks.discard)
+
+
+    async def _notify(self) -> None:
+        async with self._cond:
+            self._cond.notify_all()
 
     async def get_next(self) -> Optional[str]:
-        """Вернуть следующий URL или None, если очередь пуста."""
-        try:
-            _, _, url = self._queue.get_nowait()
-        except asyncio.QueueEmpty:
-            return None
+        """
+        Вернуть следующий URL (по убыванию приоритета, FIFO внутри равных).
+        Если куча пуста, но есть in-flight задачи — ждёт
+        """
 
-        self._queued.discard(url)
-        self._in_flight.add(url)
-        return url
+        loop = asyncio.get_running_loop()
+        if self._loop is not loop:
+            self._loop = loop
+
+        async with self._cond:
+            await self._cond.wait_for(self._may_proceed)
+            if self._stopped or not self._heap:
+                return None
+            
+            _, _, url = heapq.heappop(self._heap)
+            
+            self._queued.discard(url)
+            self._in_flight.add(url)
+            return url
 
     # ---------- статусы ----------
 
@@ -58,10 +104,12 @@ class CrawlerQueue:
         self._in_flight.discard(url)
         self._processed.add(url)
         self._failed.pop(url, None)
+        self._wake()
 
     def mark_failed(self, url: str, error: str) -> None:
         self._in_flight.discard(url)
         self._failed[url] = error
+        self._wake()
 
     # ---------- статистика ----------
 
@@ -72,7 +120,6 @@ class CrawlerQueue:
             "processed": len(self._processed),
             "failed": len(self._failed),
             "total_added": self._seq,
-            "total_failed_errors": sum(1 for _ in self._failed),
         }
 
     # ---------- утилиты ----------
