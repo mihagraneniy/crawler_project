@@ -24,10 +24,10 @@ dev = [
     "mypy>=1.10",
 ]
 
-# Код лежит в src/: модули async_crawler, html_parser и пакет mosgorsud
+# Код лежит в src/: модули краулера и пакет mosgorsud
 [tool.setuptools]
 package-dir = { "" = "src" }
-py-modules = ["async_crawler", "html_parser"]
+py-modules = ["async_crawler", "html_parser", "crawler_queue", "url_filter", "semaphore_manager"]
 packages = ["mosgorsud"]
 
 # ---------------------------------------------------------------- pytest
