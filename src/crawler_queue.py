@@ -31,22 +31,30 @@ class CrawlerQueue:
         self._processed: set[str] = set()
         self._failed: dict[str, str] = {}
 
+        # глубина
+        self._depth: dict[str, int] = {}
+
     # ---------- добавление ----------
 
-    def add_url(self, url: str, priority: int = 0) -> bool:
+    def add_url(self, url: str, priority: int = 0, depth: int = 0) -> bool:
         """
         Добавить URL в очередь.
         Возвращает False, если URL уже стоит в очереди, обрабатывается
         или уже успешно обработан.
         """
-        if url in self._queued or url in self._in_flight or url in self._processed:
+        if url in self._queued or url in self._in_flight or url in self._processed or url in self._failed:
             return False
 
         heapq.heappush(self._heap, (-priority, self._seq, url))
         self._seq += 1
         self._queued.add(url)
+        self._depth[url] = depth
         self._wake()
         return True
+
+    def get_depth(self, url: str) -> int:
+        """ Возвращает глубину для URL. Для неизвестного URL возвращает 0"""
+        return self._depth.get(url, 0)
 
     # ---------- получение ----------
     def stop(self):
@@ -64,10 +72,12 @@ class CrawlerQueue:
             try:
                 loop = asyncio.get_running_loop()
             except RuntimeError:
-                return                       # петли нет — будить некого
+                return 
             self._loop = loop
-        loop.call_soon_threadsafe(self._schedule_notify)
-
+        try:
+            loop.call_soon_threadsafe(self._schedule_notify)
+        except RuntimeError:
+            self._loop = None
 
     def _schedule_notify(self) -> None:
         task = asyncio.ensure_future(self._notify())
@@ -91,7 +101,7 @@ class CrawlerQueue:
 
         async with self._cond:
             await self._cond.wait_for(self._may_proceed)
-            if not self._heap:
+            if not self._heap or self._stopped:
                 return None
             
             _, _, url = heapq.heappop(self._heap)
@@ -131,7 +141,8 @@ class CrawlerQueue:
         urls = list(self._failed.keys())
         count = 0
         for url in urls:
+            depth = self._depth.get(url, 0)
             self._failed.pop(url, None)
-            if self.add_url(url, priority=priority):
+            if self.add_url(url, priority=priority, depth=depth):
                 count += 1
         return count
