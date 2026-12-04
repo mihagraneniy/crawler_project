@@ -7,6 +7,8 @@ from typing import Optional
 import aiohttp
 
 from html_parser import HTMLParser
+from crawler_queue import CrawlerQueue
+from url_filter import UrlFilter
 from semaphore_manager import SemaphoreManager
 
 # Настройка вывода логов (logging.basicConfig) делается в точке запуска — в demo-скриптах
@@ -46,6 +48,7 @@ class AsyncCrawler:
     def __init__(
         self,
         max_concurrent: int = 10,
+        max_depth: int = 0,
         headers: Optional[dict] = None,
         per_domain: Optional[int] = None,
     ):
@@ -64,6 +67,7 @@ class AsyncCrawler:
 
         self.max_concurrent = max_concurrent
         self.per_domain = per_domain
+        self.max_depth = max_depth
         self.headers = dict(headers or {})
         self.semaphore_manager = SemaphoreManager(max_concurrent=max_concurrent, per_domain=per_domain)
         self.session: Optional[aiohttp.ClientSession] = None
@@ -81,6 +85,55 @@ class AsyncCrawler:
             )
         return self.session
 
+
+    # ------------------------------------------------------------------ #
+    # Crawl
+    # ------------------------------------------------------------------ #
+
+    async def crawl(
+        self,
+        start_urls: list[str],
+        max_pages: int = 100,
+        same_domain_only: bool = False,
+    ) -> set[str]:
+        queue = CrawlerQueue()
+        url_filter = UrlFilter(start_urls=start_urls, same_domain_only=same_domain_only)
+        for url in start_urls:
+            queue.add_url(url, depth=0)
+
+        processed: set[str] = set()
+        taken = 0  # сколько страниц взято в работу
+
+        async def worker() -> None:
+            nonlocal taken
+            while (url := await queue.get_next()) is not None:
+                # 1. лимит страниц
+                if taken >= max_pages:
+                    queue.stop()
+                    break
+                taken += 1
+
+                # 2. загрузка
+                result = await self.fetch(url)
+                if not result.ok:
+                    queue.mark_failed(url, result.error)
+                    continue
+
+                # 3. ссылки → в очередь
+                page = await self.parser.parse_html(result.content, url)
+                depth = queue.get_depth(url)
+                if depth < self.max_depth:
+                    for link in page.get("links", []):
+                        if url_filter.allows(link):
+                            queue.add_url(link, depth=depth + 1)
+
+                queue.mark_processed(url)
+                processed.add(url)
+
+        workers = [asyncio.create_task(worker()) for _ in range(self.max_concurrent)]
+        await asyncio.gather(*workers)
+        return processed
+        
     # ------------------------------------------------------------------ #
     # Загрузка
     # ------------------------------------------------------------------ #
