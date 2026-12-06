@@ -1,4 +1,4 @@
-"""Тесты RateLimiter: интервал между стартами, домены, общий лимит, неверные параметры.
+"""Тесты RateLimiter и backoff_delay: интервал, домены, общий лимит, min_delay, jitter, backoff.
 
 Тесты замеряют реальное время. Допуск EPS нужен из-за грубого таймера Windows (~15 мс):
 asyncio.sleep может проснуться чуть раньше или позже заказанного момента.
@@ -9,7 +9,7 @@ import time
 
 import pytest
 
-from rate_limiter import RateLimiter
+from rate_limiter import RateLimiter, backoff_delay
 
 RPS = 10  # интервал 0.1 с — тесты быстрые, но разница «ждал / не ждал» хорошо видна
 INTERVAL = 1 / RPS
@@ -146,3 +146,138 @@ def test_defaults():
     limiter = RateLimiter()
     assert limiter.requests_per_second == 1.0
     assert limiter.per_domain is True
+    assert limiter.min_delay == 0.0
+    assert limiter.jitter == 0.0
+
+
+# ---------- min_delay ----------
+
+
+@pytest.mark.parametrize(
+    ("rps", "min_delay", "expected"),
+    [
+        pytest.param(10, 0.5, 0.5, id="min-delay-stricter"),
+        pytest.param(10, 0.05, 0.1, id="rps-stricter"),
+        pytest.param(10, 0.1, 0.1, id="equal"),
+        pytest.param(2, 0.0, 0.5, id="no-min-delay"),
+    ],
+)
+def test_interval_is_strictest_limit(rps, min_delay, expected):
+    assert RateLimiter(rps, min_delay=min_delay).interval == pytest.approx(expected)
+
+
+async def test_min_delay_is_respected():
+    """rps=100 разрешил бы 0.01 с, но min_delay=0.1 строже — ждём его."""
+    limiter = RateLimiter(100, min_delay=INTERVAL)
+    starts = await acquire_all(limiter, ["a"] * 3)
+
+    assert all(gap >= INTERVAL - EPS for gap in gaps(starts))
+
+
+# ---------- jitter ----------
+
+
+def fake_uniform(monkeypatch, values: list[float]) -> list[tuple[float, float]]:
+    """Подменить random.uniform: возвращать values по очереди; вернуть список аргументов вызовов."""
+    calls: list[tuple[float, float]] = []
+    it = iter(values)
+
+    def uniform(a: float, b: float) -> float:
+        calls.append((a, b))
+        return next(it)
+
+    monkeypatch.setattr("rate_limiter.random.uniform", uniform)
+    return calls
+
+
+async def test_jitter_added_to_interval(monkeypatch):
+    fake_uniform(monkeypatch, [0.2] * 3)  # «максимальный» jitter
+    limiter = RateLimiter(RPS, jitter=0.2)
+    starts = await acquire_all(limiter, ["a"] * 3)
+
+    assert all(gap >= INTERVAL + 0.2 - EPS for gap in gaps(starts))
+
+
+async def test_jitter_is_new_for_each_request(monkeypatch):
+    """Случайная добавка выбирается на каждый запрос, а не один раз в __init__."""
+    calls = fake_uniform(monkeypatch, [0.0, 0.2, 0.1, 0.0])
+    limiter = RateLimiter(RPS, jitter=0.2)
+    starts = await acquire_all(limiter, ["a"] * 4)
+
+    assert calls == [(0, 0.2)] * 4  # uniform(0, jitter) на каждый acquire
+    expected = [INTERVAL + 0.0, INTERVAL + 0.2, INTERVAL + 0.1]
+    for gap, want in zip(gaps(starts), expected):
+        assert want - EPS <= gap < want + 0.05
+
+
+async def test_zero_jitter_keeps_exact_interval():
+    limiter = RateLimiter(RPS)  # jitter=0 по умолчанию
+    starts = await acquire_all(limiter, ["a"] * 4)
+
+    assert all(INTERVAL - EPS <= gap < INTERVAL + 0.05 for gap in gaps(starts))
+
+
+async def test_real_jitter_stays_in_range():
+    """Без подмены random: паузы между interval и interval + jitter (с допуском на таймер)."""
+    limiter = RateLimiter(RPS, jitter=0.1)
+    starts = await acquire_all(limiter, ["a"] * 5)
+
+    assert all(INTERVAL - EPS <= gap < INTERVAL + 0.1 + 0.05 for gap in gaps(starts))
+
+
+async def test_jitter_does_not_delay_first_request(monkeypatch):
+    """Jitter сдвигает следующий слот, а первый запрос идёт сразу."""
+    fake_uniform(monkeypatch, [1.0])
+    limiter = RateLimiter(RPS, jitter=1.0)
+
+    assert await timed(limiter.acquire("a")) < EPS
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "name"),
+    [
+        ({"min_delay": -0.1}, "min_delay"),
+        ({"jitter": -0.1}, "jitter"),
+    ],
+)
+def test_negative_delays_rejected(kwargs, name):
+    with pytest.raises(ValueError, match=name):
+        RateLimiter(**kwargs)
+
+
+def test_zero_delays_allowed():
+    limiter = RateLimiter(min_delay=0, jitter=0)
+    assert (limiter.min_delay, limiter.jitter) == (0, 0)
+
+
+# ---------- backoff_delay ----------
+
+
+@pytest.mark.parametrize(
+    ("attempt", "kwargs", "expected"),
+    [
+        pytest.param(0, {}, 1.0, id="first-retry"),
+        pytest.param(1, {}, 2.0, id="doubles"),
+        pytest.param(3, {}, 8.0, id="third"),
+        pytest.param(4, {}, 16.0, id="fourth"),
+        pytest.param(5, {}, 30.0, id="capped-by-default-max"),
+        pytest.param(100, {}, 30.0, id="huge-attempt-capped"),
+        pytest.param(2, {"base": 0.5}, 2.0, id="custom-base"),
+        pytest.param(3, {"max_delay": 5}, 5.0, id="custom-max"),
+        pytest.param(0, {"base": 0.1, "max_delay": 0.05}, 0.05, id="max-below-base"),
+    ],
+)
+def test_backoff_delay(attempt, kwargs, expected):
+    assert backoff_delay(attempt, **kwargs) == pytest.approx(expected)
+
+
+def test_backoff_grows_until_cap():
+    delays = [backoff_delay(n, max_delay=10) for n in range(6)]
+
+    assert delays == sorted(delays)  # не убывает
+    assert delays[-1] == 10
+
+
+def test_backoff_negative_attempt():
+    with pytest.raises(ValueError, match="attempt"):
+        backoff_delay(-1)
