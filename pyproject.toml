@@ -27,7 +27,7 @@ dev = [
 # Код лежит в src/: модули краулера и пакет mosgorsud
 [tool.setuptools]
 package-dir = { "" = "src" }
-py-modules = ["async_crawler", "html_parser", "crawler_queue", "url_filter", "semaphore_manager"]
+py-modules = ["async_crawler", "html_parser", "crawler_queue", "url_filter", "semaphore_manager", "rate_limiter"]
 packages = ["mosgorsud"]
 
 # ---------------------------------------------------------------- pytest
