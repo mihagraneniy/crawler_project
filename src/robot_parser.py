@@ -71,3 +71,4 @@ class RobotsParser:
         delay = parser.crawl_delay(user_agent)
 
         return float(delay) if delay is not None else 0.0
+
