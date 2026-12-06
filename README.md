@@ -6,13 +6,17 @@
 
 ```
 src/                     код
-├── async_crawler.py     AsyncCrawler, FetchResult — загрузка страниц (день 1) и fetch_and_parse (день 2)
+├── async_crawler.py     AsyncCrawler, FetchResult — загрузка (день 1), fetch_and_parse (день 2), crawl (день 3)
 ├── html_parser.py       HTMLParser — ссылки, текст, метаданные, картинки, заголовки, таблицы, списки (день 2)
+├── crawler_queue.py     CrawlerQueue — очередь URL с приоритетами, глубиной и статусами (день 3)
+├── url_filter.py        UrlFilter, get_domain — фильтр ссылок: схема, домен, include/exclude (день 3)
+├── semaphore_manager.py SemaphoreManager — общий лимит запросов и лимит на домен (день 3)
 └── mosgorsud/
     └── url_builder.py   MosGorsudUrlBuilder — URL поиска на mos-gorsud.ru
 demo/                    демонстрационные скрипты
 ├── demo_day1.py         последовательная и параллельная загрузка, статусы, время
-└── demo_day2.py         загрузка и парсинг страниц со статистикой
+├── demo_day2.py         загрузка и парсинг страниц со статистикой
+└── demo_day3.py         обход сайта с глубиной, лимитами и прогрессом
 tests/                   pytest
 .github/                 CI (GitHub Actions)
 pyproject.toml           зависимости и настройки ruff, mypy, pytest, coverage
@@ -33,8 +37,38 @@ pip install -e ".[dev]"
 ```
 python demo/demo_day1.py
 python demo/demo_day2.py
-python demo/demo_parser.py
+python demo/demo_day3.py
 ```
+
+## Обход сайта (день 3)
+
+```python
+import asyncio
+from async_crawler import AsyncCrawler
+
+async def main():
+    crawler = AsyncCrawler(max_concurrent=5, per_domain=3, max_depth=2)
+    try:
+        pages = await crawler.crawl(
+            ["https://quotes.toscrape.com/"],
+            max_pages=30,
+            same_domain_only=True,
+            exclude_patterns=[r"/login"],
+        )
+    finally:
+        await crawler.close()
+    print(len(pages), crawler.failed_urls, crawler.crawl_stats)
+
+asyncio.run(main())
+```
+
+Как устроен `crawl()`:
+- **воркеры** (`max_concurrent` штук) берут URL из `CrawlerQueue`; очередь выдаёт ближние страницы раньше дальних и не пускает дубли;
+- **глубина**: `max_depth=0` — только стартовые страницы, `1` — плюс ссылки с них и т. д. (по умолчанию 2);
+- **фильтр**: найденные ссылки проходят `UrlFilter` (только http/https, `same_domain_only`, `include_patterns`, `exclude_patterns`); стартовые URL фильтр не проверяет;
+- **лимиты**: `max_pages` — сколько страниц взять в работу всего (включая неудачные); `SemaphoreManager` ограничивает одновременные запросы — всего и к одному домену (`per_domain`);
+- **результаты** последнего обхода: `visited_urls`, `processed_urls`, `failed_urls` (`{url: ошибка}`), `crawl_stats` (счётчики, время, страниц в секунду);
+- **прогресс** пишется в лог `async_crawler` на уровне INFO каждые `progress_every` страниц.
 
 ## Проверки локально
 

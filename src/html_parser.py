@@ -116,7 +116,9 @@ class HTMLParser:
         parts = urlsplit(absolute_url)
         if parts.scheme not in ALLOWED_SCHEMES or not parts.netloc:
             return None
-        return absolute_url
+        # urljoin не трогает ссылку со схемой, отличной от base ("HTTP://..." при https-базе),
+        # а urlsplit схему уже понизил — подставляем её, чтобы один URL не попадал в очередь дважды
+        return parts.scheme + absolute_url[len(parts.scheme) :]
 
     def extract_links(self, soup: BeautifulSoup, base_url: str, same_domain_only: bool = False) -> list[str]:
         """
