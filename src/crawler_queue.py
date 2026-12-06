@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-import asyncio, heapq
+import asyncio
+import heapq
 from typing import Optional
 
 
@@ -9,7 +10,7 @@ class CrawlerQueue:
     Асинхронная очередь URL с приоритетами и отслеживанием статусов.
 
     Приоритет: чем больше число, тем раньше URL будет получен.
-    Внутри очереди хранится настройка (-priority, seq, url), где seq —
+    Внутри очереди хранится кортеж (-priority, seq, url), где seq —
     монотонный счётчик, обеспечивающий FIFO среди одинаковых приоритетов.
     """
    
@@ -39,8 +40,8 @@ class CrawlerQueue:
     def add_url(self, url: str, priority: int = 0, depth: int = 0) -> bool:
         """
         Добавить URL в очередь.
-        Возвращает False, если URL уже стоит в очереди, обрабатывается
-        или уже успешно обработан.
+        Возвращает False, если URL уже стоит в очереди, обрабатывается,
+        обработан или упал (повторить упавшие — retry_failed).
         """
         if url in self._queued or url in self._in_flight or url in self._processed or url in self._failed:
             return False
@@ -57,7 +58,8 @@ class CrawlerQueue:
         return self._depth.get(url, 0)
 
     # ---------- получение ----------
-    def stop(self):
+    def stop(self) -> None:
+        """Остановить выдачу: get_next во всех воркерах вернёт None, даже если в очереди есть URL."""
         self._stopped = True
         self._wake()
 
@@ -133,6 +135,16 @@ class CrawlerQueue:
             "failed": len(self._failed),
             "total_added": self._seq,
         }
+
+    @property
+    def processed(self) -> frozenset[str]:
+        """Успешно обработанные URL (копия, изменения не влияют на очередь)."""
+        return frozenset(self._processed)
+
+    @property
+    def failed(self) -> dict[str, str]:
+        """Неудачные URL: {url: текст ошибки} (копия)."""
+        return dict(self._failed)
 
     # ---------- утилиты ----------
 

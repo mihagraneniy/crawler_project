@@ -184,9 +184,48 @@ async def test_mark_failed_stores_error(queue):
     await get(queue)
     queue.mark_failed("a", "HTTP 404")
 
-    assert queue._failed == {"a": "HTTP 404"}  # публичного геттера ошибок пока нет
+    assert queue.failed == {"a": "HTTP 404"}
     assert queue.get_stats()["failed"] == 1
     assert queue.get_stats()["in_flight"] == 0
+
+
+async def test_processed_and_failed_are_copies(queue):
+    for url in ["ok", "bad"]:
+        queue.add_url(url)
+    queue.mark_processed(await get(queue))
+    queue.mark_failed(await get(queue), "err")
+
+    assert queue.processed == frozenset({"ok"})
+    queue.failed.clear()  # изменение копии не трогает очередь
+    assert queue.failed == {"bad": "err"}
+
+
+# ---------- глубина ----------
+
+
+async def test_depth_stored(queue):
+    queue.add_url("root")
+    queue.add_url("child", depth=3)
+
+    assert queue.get_depth("root") == 0
+    assert queue.get_depth("child") == 3
+    assert queue.get_depth("unknown") == 0
+
+
+async def test_duplicate_does_not_change_depth(queue):
+    queue.add_url("a", depth=1)
+    queue.add_url("a", depth=5)  # дубль отклонён — глубина остаётся первой
+
+    assert queue.get_depth("a") == 1
+
+
+async def test_retry_failed_keeps_depth(queue):
+    queue.add_url("a", depth=2)
+    await get(queue)
+    queue.mark_failed("a", "Timeout")
+
+    queue.retry_failed()
+    assert queue.get_depth("a") == 2
 
 
 async def test_retry_failed_requeues_urls(queue):
