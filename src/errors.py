@@ -1,6 +1,26 @@
 import asyncio
+
 import aiohttp
 
+
+class CrawlerError(Exception):
+    """ БАЗОВЫЙ КЛАСС ошибки"""
+    def __init__(self, message: str, url: str | None = None, status: int | None = None) -> None:
+        super().__init__(message)
+        self.url = url
+        self.status = status
+
+class TransientError(CrawlerError):
+    """ Временные ошибки (таймауты, 503, 429) """
+
+class PermanentError(CrawlerError):
+    """ Постоянные ошибки (404, 403, 401)"""
+
+class NetworkError(CrawlerError):
+    """ Сетевые ошибки (connection refused, DNS)"""
+
+class ParseError(CrawlerError):
+    """ Ошибки парсинга"""
 
 # HTTP-статусы, при которых имеет смысл повторить запрос
 TRANSIENT_STATUSES = frozenset({
@@ -61,22 +81,3 @@ def classify_exception(error: Exception, url: str | None = None) -> CrawlerError
         url=url,
         status=None
     )
-
-class CrawlerError(Exception):
-    """ БАЗОВЫЙ КЛАСС ошибки"""
-    def __init__(self, message, url, status):
-        super().__init__(message)
-        self.url = url
-        self.status = status
-
-class TransientError(CrawlerError):
-    """ Временные ошибки (таймауты, 503, 429) """
-
-class PermanentError(CrawlerError):
-    """ Постоянные ошибки (404, 403, 401)"""
-
-class NetworkError(CrawlerError):
-    """ Сетевые ошибки (connection refused, DNS)"""
-
-class ParseError(CrawlerError):
-    """ Ошибки парсинга"""
