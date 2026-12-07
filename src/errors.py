@@ -1,8 +1,9 @@
 class CrawlerError(Exception):
-    """ БАЗОВЫЙ КЛАСС ошибки парсинга"""
-    def __init__(self):
-        pass
-
+    """ БАЗОВЫЙ КЛАСС ошибки"""
+    def __init__(self, message, url, status):
+        super().__init__(message)
+        self.url = url
+        self.status = status
 
 class TransientError():
     """ Временные ошибки (таймауты, 503, 429) """
