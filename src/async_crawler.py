@@ -220,11 +220,7 @@ class AsyncCrawler:
             elapsed,
             self.crawl_stats["pages_per_second"],
         )
-<<<<<<< HEAD
-        return self.processed_urls.copy()
-=======
         return dict(self.processed_urls)
->>>>>>> 40ba0b5c62f8c3110d81f0de6321481174311ecb
 
     def _log_progress(self, queue: CrawlerQueue, started: float, max_pages: int) -> None:
         stats = queue.get_stats()
