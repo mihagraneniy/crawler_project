@@ -1,26 +1,45 @@
+"""Ошибки краулера и их классификация.
+
+Иерархия:
+    CrawlerError            базовый класс: сообщение, url, status
+    ├── TransientError      временные: таймауты, 429, 503, 500… — имеет смысл повторить
+    ├── NetworkError        сеть: отказ в соединении, DNS, обрыв — имеет смысл повторить
+    ├── PermanentError      постоянные: 404, 403, 401… — повторять бесполезно
+    └── ParseError          страница загрузилась, но не разобралась
+
+classify_status / classify_exception не бросают, а возвращают ошибку нашего типа:
+бросает вызывающий код — `raise classify_exception(error, url) from error`.
+"""
+
 import asyncio
 
 import aiohttp
 
 
 class CrawlerError(Exception):
-    """ БАЗОВЫЙ КЛАСС ошибки"""
+    """Базовый класс всех ошибок краулера."""
+
     def __init__(self, message: str, url: str | None = None, status: int | None = None) -> None:
         super().__init__(message)
         self.url = url
         self.status = status
 
+
 class TransientError(CrawlerError):
-    """ Временные ошибки (таймауты, 503, 429) """
+    """Временные ошибки (таймауты, 503, 429)."""
+
 
 class PermanentError(CrawlerError):
-    """ Постоянные ошибки (404, 403, 401)"""
+    """Постоянные ошибки (404, 403, 401)."""
+
 
 class NetworkError(CrawlerError):
-    """ Сетевые ошибки (connection refused, DNS)"""
+    """Сетевые ошибки (connection refused, DNS)."""
+
 
 class ParseError(CrawlerError):
-    """ Ошибки парсинга"""
+    """Ошибки парсинга."""
+
 
 # HTTP-статусы, при которых имеет смысл повторить запрос
 TRANSIENT_STATUSES = frozenset({
@@ -54,13 +73,13 @@ def classify_exception(error: Exception, url: str | None = None) -> CrawlerError
 
     # HTTP-ошибки (4xx, 5xx)
     if isinstance(error, aiohttp.ClientResponseError):
-        return classify_status(
-            status=error.status,
-            url=url or str(error.request_info.real_url)
-        )
+        if url is None and error.request_info is not None:  # request_info бывает None, если ошибку создали вручную
+            url = str(error.request_info.real_url)
+        return classify_status(status=error.status, url=url)
 
-    # Таймауты — временные ошибки
-    if isinstance(error, (asyncio.TimeoutError, aiohttp.ServerTimeoutError)):
+    # Таймауты — временные ошибки. Проверка раньше ClientConnectionError:
+    # aiohttp.ServerTimeoutError — подкласс и TimeoutError, и ClientConnectionError
+    if isinstance(error, asyncio.TimeoutError):
         return TransientError(
             message=f"Request timeout: {error}",
             url=url,
