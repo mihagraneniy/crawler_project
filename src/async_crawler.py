@@ -91,7 +91,7 @@ class AsyncCrawler:
 
         # результаты последнего crawl()
         self.visited_urls: set[str] = set()
-        self.processed_urls: set[str] = set()
+        self.processed_urls: dict[str, dict] = {}
         self.failed_urls: dict[str, str] = {}
         self.crawl_stats: dict = {}
 
@@ -150,7 +150,7 @@ class AsyncCrawler:
             queue.add_url(url, depth=0)
 
         self.visited_urls = set()
-        self.processed_urls = set()
+        self.processed_urls = {}
         self.failed_urls = {}
         started = time.perf_counter()
         logger.info(
@@ -176,6 +176,7 @@ class AsyncCrawler:
                 return
 
             page = await self.parser.parse_html(result.content, url)
+            self.processed_urls[url] = page
             depth = queue.get_depth(url)
             if depth < self.max_depth:
                 for link in page.get("links", []):
@@ -219,7 +220,7 @@ class AsyncCrawler:
             elapsed,
             self.crawl_stats["pages_per_second"],
         )
-        return set(self.processed_urls)
+        return self.processed_urls.copy()
 
     def _log_progress(self, queue: CrawlerQueue, started: float, max_pages: int) -> None:
         stats = queue.get_stats()
