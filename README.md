@@ -57,7 +57,9 @@ async def main():
         )
     finally:
         await crawler.close()
-    print(len(pages), crawler.failed_urls, crawler.crawl_stats)
+    for url, page in pages.items():          # {url: результат HTMLParser.parse_html}
+        print(url, page["title"], len(page["links"]))
+    print(crawler.failed_urls, crawler.crawl_stats)
 
 asyncio.run(main())
 ```
@@ -67,7 +69,8 @@ asyncio.run(main())
 - **глубина**: `max_depth=0` — только стартовые страницы, `1` — плюс ссылки с них и т. д. (по умолчанию 2);
 - **фильтр**: найденные ссылки проходят `UrlFilter` (только http/https, `same_domain_only`, `include_patterns`, `exclude_patterns`); стартовые URL фильтр не проверяет;
 - **лимиты**: `max_pages` — сколько страниц взять в работу всего (включая неудачные); `SemaphoreManager` ограничивает одновременные запросы — всего и к одному домену (`per_domain`);
-- **результаты** последнего обхода: `visited_urls`, `processed_urls`, `failed_urls` (`{url: ошибка}`), `crawl_stats` (счётчики, время, страниц в секунду);
+- **результаты**: `crawl()` возвращает `{url: результат парсинга}` — заголовок, текст, ссылки, метаданные, картинки, заголовки, таблицы, списки (всё сериализуется в JSON); после обхода доступны также `visited_urls`, `processed_urls` (тот же словарь), `failed_urls` (`{url: ошибка}`), `crawl_stats` (счётчики, время, страниц в секунду);
+- **демо** `demo/demo_day3.py` сохраняет результаты в `demo/output/day3_pages.json` (папка `output/` в `.gitignore`);
 - **прогресс** пишется в лог `async_crawler` на уровне INFO каждые `progress_every` страниц.
 
 ## Проверки локально

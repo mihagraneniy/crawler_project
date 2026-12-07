@@ -11,6 +11,7 @@
 """
 
 import asyncio
+import json
 import logging
 from collections import Counter
 
@@ -80,7 +81,7 @@ async def crawler():
     await asyncio.sleep(0.01)  # дать отработать задачам пробуждения очереди
 
 
-async def crawl(crawler: AsyncCrawler, site: Site, **kwargs) -> set[str]:
+async def crawl(crawler: AsyncCrawler, site: Site, **kwargs) -> dict[str, dict]:
     kwargs.setdefault("same_domain_only", True)
     return await asyncio.wait_for(crawler.crawl([site.url("/")], **kwargs), TIMEOUT)
 
@@ -91,10 +92,47 @@ async def crawl(crawler: AsyncCrawler, site: Site, **kwargs) -> set[str]:
 async def test_crawls_whole_site(crawler, site):
     result = await crawl(crawler, site)
 
-    assert result == site.urls("/", "/a", "/b", "/c", "/d")
+    assert set(result) == site.urls("/", "/a", "/b", "/c", "/d")
     assert crawler.processed_urls == result
     assert crawler.failed_urls == {site.url("/broken"): "HTTP 404"}
-    assert crawler.visited_urls == result | {site.url("/broken")}
+    assert crawler.visited_urls == set(result) | {site.url("/broken")}
+
+
+# ---------- результаты парсинга ----------
+
+
+async def test_result_contains_parsed_pages(crawler, site):
+    """Значения — результаты HTMLParser.parse_html, а не просто отметка «обработано»."""
+    result = await crawl(crawler, site)
+
+    for url, page in result.items():
+        assert page["url"] == url
+        assert {"title", "text", "links", "metadata", "headings"} <= page.keys()
+
+    assert set(result[site.url("/")]["links"]) == site.urls("/a", "/b")
+    assert set(result[site.url("/c")]["links"]) == site.urls("/d") | {site.external}
+
+
+async def test_failed_pages_not_in_result(crawler, site):
+    result = await crawl(crawler, site)
+
+    assert site.url("/broken") not in result
+    assert site.url("/broken") not in crawler.processed_urls
+
+
+async def test_result_is_copy(crawler, site):
+    """Изменение возвращённого словаря не портит состояние краулера."""
+    result = await crawl(crawler, site)
+    result.clear()
+
+    assert len(crawler.processed_urls) == 5
+
+
+async def test_result_is_json_serializable(crawler, site):
+    """Результаты можно сохранить в JSON (так делает demo_day3.py)."""
+    result = await crawl(crawler, site)
+
+    assert json.loads(json.dumps(result, ensure_ascii=False)) == result
 
 
 async def test_each_page_fetched_once(crawler, site):
@@ -116,7 +154,7 @@ async def test_each_page_fetched_once(crawler, site):
 async def test_max_depth(crawler, site, max_depth, expected):
     crawler.max_depth = max_depth
 
-    assert await crawl(crawler, site) == site.urls(*expected)
+    assert set(await crawl(crawler, site)) == site.urls(*expected)
 
 
 async def test_external_link_followed_without_same_domain(crawler, site):
@@ -157,14 +195,14 @@ async def test_exclude_patterns(crawler, site):
     """/broken достижим только через /b — тоже не посещается."""
     result = await crawl(crawler, site, exclude_patterns=[r"/b$"])
 
-    assert result == site.urls("/", "/a", "/c", "/d")
+    assert set(result) == site.urls("/", "/a", "/c", "/d")
     assert crawler.failed_urls == {}
 
 
 async def test_include_patterns_do_not_block_start_url(crawler, site):
     result = await crawl(crawler, site, include_patterns=[r"/(a|c)$"])
 
-    assert result == site.urls("/", "/a", "/c")
+    assert set(result) == site.urls("/", "/a", "/c")
 
 
 # ---------- ошибки ----------
@@ -181,7 +219,7 @@ async def test_parse_error_marks_page_failed(crawler, site, monkeypatch):
     monkeypatch.setattr(crawler.parser, "parse_html", flaky_parse)
     result = await crawl(crawler, site)
 
-    assert result == site.urls("/", "/b")  # /c и /d достижимы только через /a
+    assert set(result) == site.urls("/", "/b")  # /c и /d достижимы только через /a
     assert crawler.failed_urls == {
         site.url("/a"): "RuntimeError: boom",
         site.url("/broken"): "HTTP 404",
@@ -191,7 +229,7 @@ async def test_parse_error_marks_page_failed(crawler, site, monkeypatch):
 async def test_unreachable_start_url(crawler):
     result = await asyncio.wait_for(crawler.crawl(["http://127.0.0.1:1/"]), TIMEOUT)
 
-    assert result == set()
+    assert result == {}
     assert list(crawler.failed_urls) == ["http://127.0.0.1:1/"]
 
 
@@ -223,7 +261,8 @@ async def test_repeated_crawl_resets_results(crawler, site):
     crawler.max_depth = 0
     result = await crawl(crawler, site)
 
-    assert result == site.urls("/")
+    assert set(result) == site.urls("/")
+    assert crawler.processed_urls == result
     assert crawler.failed_urls == {}
     assert crawler.visited_urls == site.urls("/")
 
