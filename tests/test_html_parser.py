@@ -231,3 +231,15 @@ def test_parser_backend_lxml():
     soup = HTMLParser(parser="lxml")._build_soup("<p>x")
     assert isinstance(soup, BeautifulSoup)
     assert soup.p.text == "x"
+
+
+@pytest.mark.parametrize(
+    ("html", "expected"),
+    [
+        pytest.param("<table><tr></tr><tr><td>a</td></tr></table>", [[["a"]]], id="empty-row-skipped"),
+        pytest.param("<table></table>", [], id="empty-table-skipped"),
+        pytest.param("<table><tr></tr></table>", [], id="table-of-empty-rows-skipped"),
+    ],
+)
+def test_extract_tables_skips_empty(parser, html, expected):
+    assert parser.extract_tables(parser._build_soup(html)) == expected

@@ -302,3 +302,41 @@ async def test_workers_crawl_whole_graph(queue, workers):
 
     assert sorted(handled) == sorted(graph)
     assert queue.get_stats()["processed"] == len(graph)
+
+
+async def test_retry_failed_skips_url_already_queued(queue):
+    """URL помечен упавшим, пока ещё стоял в очереди: retry_failed не ставит его второй раз."""
+    queue.add_url("a")
+    queue.mark_failed("a", "Timeout")  # "a" не брали из очереди — она там всё ещё стоит
+
+    assert queue.retry_failed() == 0
+    assert queue.failed == {}
+    assert await get(queue) == "a"
+    queue.mark_processed("a")
+    assert await get(queue) is None  # в очереди был ровно один экземпляр
+
+
+# ---------- работа вне event loop ----------
+
+
+def test_add_url_outside_event_loop():
+    """add_url без запущенного loop не падает: будить некого."""
+    q = CrawlerQueue()
+
+    assert q.add_url("a") is True
+    assert q._loop is None
+
+
+def test_add_url_after_loop_closed():
+    """Loop, в котором работала очередь, закрыт: add_url не падает и забывает старый loop."""
+    q = CrawlerQueue()
+
+    async def use() -> None:
+        q.add_url("a")
+        await q.get_next()
+
+    asyncio.run(use())
+    assert q._loop is not None
+
+    assert q.add_url("b") is True
+    assert q._loop is None

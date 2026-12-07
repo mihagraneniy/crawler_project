@@ -182,3 +182,15 @@ def test_params_property_returns_merged_copy(builder):
 
 def test_format_date_none():
     assert MosGorsudUrlBuilder.format_date(None) is None
+
+
+def test_eq_with_other_type(builder):
+    assert builder.__eq__("not a builder") is NotImplemented
+    assert builder != "not a builder"
+
+
+def test_repr(builder):
+    text = repr(builder.with_params(page=2))
+
+    assert text.startswith("MosGorsudUrlBuilder(")
+    assert "'page': '2'" in text  # параметры хранятся строками

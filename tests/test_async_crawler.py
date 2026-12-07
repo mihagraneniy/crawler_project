@@ -359,3 +359,17 @@ def test_per_domain_passed_to_manager():
 def test_invalid_per_domain():
     with pytest.raises(ValueError, match="per_domain"):
         AsyncCrawler(max_concurrent=5, per_domain=0)
+
+
+@pytest.mark.asyncio
+async def test_fetch_and_parse_empty_parse_result(crawler, rich_url, monkeypatch, caplog):
+    """Страница загрузилась, но парсер ничего не вернул — {} и предупреждение в логе."""
+
+    async def empty_parse(html, url):
+        return {}
+
+    monkeypatch.setattr(crawler.parser, "parse_html", empty_parse)
+    with caplog.at_level("WARNING", logger="async_crawler"):
+        assert await crawler.fetch_and_parse(f"{rich_url}/page") == {}
+
+    assert any("Не удалось распарсить" in r.getMessage() for r in caplog.records)

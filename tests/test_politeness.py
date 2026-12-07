@@ -439,3 +439,14 @@ async def test_metrics_reset_between_crawls(make_crawler, site):
     assert crawler.crawl_stats["requests"] == 1
     assert crawler.crawl_stats["blocked_by_robots"] == 0
     assert crawler.blocked_urls == set()
+
+
+async def test_url_without_host_skips_robots(make_crawler):
+    """URL без хоста не ломает проверку robots.txt: обычная загрузка возвращает понятную ошибку."""
+    crawler = make_crawler(respect_robots=True)
+    result = await crawler.fetch("not a url")
+
+    assert result.blocked is False
+    assert not result.ok
+    assert result.attempts == 1
+    assert crawler.robots._tasks == {}  # robots.txt не загружался
