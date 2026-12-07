@@ -11,12 +11,15 @@ src/                     код
 ├── crawler_queue.py     CrawlerQueue — очередь URL с приоритетами, глубиной и статусами (день 3)
 ├── url_filter.py        UrlFilter, get_domain — фильтр ссылок: схема, домен, include/exclude (день 3)
 ├── semaphore_manager.py SemaphoreManager — общий лимит запросов и лимит на домен (день 3)
+├── rate_limiter.py      RateLimiter, backoff_delay — частота запросов, паузы, Crawl-delay, задержка повторов (день 4)
+├── robots_parser.py     RobotsParser — разбор robots.txt и асинхронная загрузка с кэшем (день 4)
 └── mosgorsud/
     └── url_builder.py   MosGorsudUrlBuilder — URL поиска на mos-gorsud.ru
 demo/                    демонстрационные скрипты
 ├── demo_day1.py         последовательная и параллельная загрузка, статусы, время
 ├── demo_day2.py         загрузка и парсинг страниц со статистикой
-└── demo_day3.py         обход сайта с глубиной, лимитами и прогрессом
+├── demo_day3.py         обход сайта с глубиной, лимитами и прогрессом
+└── demo_day4.py         robots.txt и вежливый обход с метриками
 tests/                   pytest
 .github/                 CI (GitHub Actions)
 pyproject.toml           зависимости и настройки ruff, mypy, pytest, coverage
@@ -38,6 +41,7 @@ pip install -e ".[dev]"
 python demo/demo_day1.py
 python demo/demo_day2.py
 python demo/demo_day3.py
+python demo/demo_day4.py
 ```
 
 ## Обход сайта (день 3)
@@ -72,6 +76,29 @@ asyncio.run(main())
 - **результаты**: `crawl()` возвращает `{url: результат парсинга}` — заголовок, текст, ссылки, метаданные, картинки, заголовки, таблицы, списки (всё сериализуется в JSON); после обхода доступны также `visited_urls`, `processed_urls` (тот же словарь), `failed_urls` (`{url: ошибка}`), `crawl_stats` (счётчики, время, страниц в секунду);
 - **демо** `demo/demo_day3.py` сохраняет результаты в `demo/output/day3_pages.json` (папка `output/` в `.gitignore`);
 - **прогресс** пишется в лог `async_crawler` на уровне INFO каждые `progress_every` страниц.
+
+## Вежливый краулер (день 4)
+
+```python
+crawler = AsyncCrawler(
+    max_concurrent=5,
+    requests_per_second=2.0,   # не чаще 2 запросов в секунду к одному домену
+    min_delay=0.5,             # минимальная пауза между запросами к домену, с
+    jitter=0.2,                # случайная добавка к паузе 0…0.2 с
+    respect_robots=True,       # соблюдать robots.txt
+    user_agent="MyBot/1.0",    # заголовок User-Agent и имя бота для правил robots.txt
+    max_retries=3,             # повторы при 429, 5xx, таймауте, обрыве соединения
+)
+```
+
+Все новые параметры только именованные и по умолчанию выключены — без них краулер работает как в днях 1–3.
+
+- **Частота**: `RateLimiter` выдаёт каждому запросу к домену свой момент старта; интервал — самое строгое из `1 / requests_per_second`, `min_delay` и `Crawl-delay`. Семафоры ограничивают, *сколько* запросов идёт одновременно, лимитер — *как часто* они стартуют.
+- **robots.txt** загружается один раз на хост (`RobotsParser.fetch_robots`, одновременные запросы ждут одну загрузку). 200 — правила из файла, 4xx — ограничений нет, 5xx и сетевая ошибка — ограничений нет + warning. Запрещённые URL не загружаются, пишутся в лог и попадают в `blocked_urls` (не в `failed_urls`). `Crawl-delay` увеличивает интервал для домена.
+- **Повторы**: 429, 500, 502, 503, 504, таймаут и обрыв соединения повторяются до `max_retries` раз с паузой `retry_base_delay * 2**попытка` (не больше `retry_max_delay`); заголовок `Retry-After` учитывается. 404, 403 и остальные 4xx не повторяются.
+- **Метрики** в `crawl_stats`: `requests` (HTTP-запросы с повторами), `retries`, `requests_per_second`, `avg_wait` (средняя пауза лимитера), `avg_response_time`, `blocked_by_robots`.
+
+Особенности `urllib.robotparser`, на котором построен разбор: порядок Allow/Disallow зависит от версии Python (старые версии берут первое совпавшее правило, новые — самое длинное, как в RFC 9309); дробный `Crawl-delay` игнорируется.
 
 ## Проверки локально
 

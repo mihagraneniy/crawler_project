@@ -281,3 +281,51 @@ def test_backoff_grows_until_cap():
 def test_backoff_negative_attempt():
     with pytest.raises(ValueError, match="attempt"):
         backoff_delay(-1)
+
+
+# ---------- Crawl-delay (set_crawl_delay) ----------
+
+
+def test_crawl_delay_raises_interval_for_domain_only():
+    limiter = RateLimiter(RPS)
+    limiter.set_crawl_delay("a", 2.0)
+
+    assert limiter.interval_for("a") == 2.0
+    assert limiter.interval_for("b") == pytest.approx(INTERVAL)
+    assert limiter.interval == pytest.approx(INTERVAL)  # общий интервал не меняется
+
+
+def test_crawl_delay_smaller_than_interval_ignored():
+    limiter = RateLimiter(1)  # интервал 1 с
+    limiter.set_crawl_delay("a", 0.5)
+
+    assert limiter.interval_for("a") == 1.0
+
+
+def test_crawl_delay_never_decreases():
+    limiter = RateLimiter(RPS)
+    limiter.set_crawl_delay("a", 2.0)
+    limiter.set_crawl_delay("a", 1.0)
+
+    assert limiter.interval_for("a") == 2.0
+
+
+def test_crawl_delay_global_when_per_domain_false():
+    limiter = RateLimiter(RPS, per_domain=False)
+    limiter.set_crawl_delay("a", 2.0)
+
+    assert limiter.interval_for("b") == 2.0
+
+
+def test_negative_crawl_delay_rejected():
+    with pytest.raises(ValueError, match="seconds"):
+        RateLimiter().set_crawl_delay("a", -1)
+
+
+async def test_crawl_delay_slows_acquire():
+    limiter = RateLimiter(RPS)
+    limiter.set_crawl_delay("a", 0.3)
+    starts = await acquire_all(limiter, ["a", "a"])
+
+    assert gaps(starts)[0] >= 0.3 - EPS
+    assert await timed(limiter.acquire("b")) < EPS  # другой домен не задет

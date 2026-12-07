@@ -1,13 +1,20 @@
 """Тесты RobotsParser: Disallow/Allow, группы user-agent, Crawl-delay, ключ хоста.
 
 Часть тестов фиксирует особенности urllib.robotparser, на котором построен RobotsParser:
-правила проверяются по порядку (первое совпадение, а не самое длинное), дробный Crawl-delay
-игнорируется. Если поведение изменится (новая версия Python или свой парсер), эти тесты об этом скажут.
+- порядок Allow/Disallow зависит от версии Python: старый robotparser берёт первое совпавшее правило,
+  новый (по RFC 9309, с поддержкой * и $) — самое длинное;
+- дробный Crawl-delay игнорируется.
+Если поведение изменится (новая версия Python или свой парсер), эти тесты об этом скажут.
 """
+
+import urllib.robotparser
 
 import pytest
 
 from robots_parser import RobotsParser
+
+# Новый robotparser (RFC 9309) появился вместе с поддержкой шаблонов * и $ — по ней и определяем версию.
+STDLIB_LONGEST_MATCH = hasattr(urllib.robotparser, "translate_pattern")
 
 BASE = "https://site.ru"
 ROBOTS = """
@@ -81,12 +88,21 @@ def test_empty_robots_allows_everything():
 # ---------- Allow и порядок правил ----------
 
 
-def test_allow_after_disallow_is_ignored():
-    """Особенность urllib.robotparser: первое совпавшее правило побеждает.
+ALLOW_AFTER_DISALLOW = "User-agent: *\nDisallow: /search\nAllow: /search/help\n"
 
-    По RFC 9309 (и у Google) /search/help был бы разрешён — побеждает самое длинное правило.
-    """
-    robots = parsed("User-agent: *\nDisallow: /search\nAllow: /search/help\n")
+
+@pytest.mark.skipif(not STDLIB_LONGEST_MATCH, reason="старый urllib.robotparser: первое совпадение")
+def test_longest_rule_wins():
+    """RFC 9309 (и Google): побеждает самое длинное совпавшее правило, порядок строк не важен."""
+    robots = parsed(ALLOW_AFTER_DISALLOW)
+    assert robots.can_fetch(BASE + "/search/help") is True
+    assert robots.can_fetch(BASE + "/search/other") is False
+
+
+@pytest.mark.skipif(STDLIB_LONGEST_MATCH, reason="новый urllib.robotparser: самое длинное правило")
+def test_first_rule_wins_in_old_stdlib():
+    """Старый urllib.robotparser: первое совпавшее правило побеждает, Allow после Disallow не работает."""
+    robots = parsed(ALLOW_AFTER_DISALLOW)
     assert robots.can_fetch(BASE + "/search/help") is False
 
 
