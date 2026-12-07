@@ -44,7 +44,7 @@ class AsyncCrawler:
 
     После crawl() результаты последнего обхода лежат в атрибутах:
         visited_urls:   все URL, взятые в работу;
-        processed_urls: успешно загруженные и распарсенные;
+        processed_urls: {url: результат HTMLParser.parse_html} для успешно загруженных и распарсенных;
         failed_urls:    {url: текст ошибки} для неудачных;
         crawl_stats:    сводка (страницы, ошибки, время, скорость).
     """
@@ -118,7 +118,7 @@ class AsyncCrawler:
         include_patterns: Iterable[str] = (),
         exclude_patterns: Iterable[str] = (),
         progress_every: int = 10,
-    ) -> set[str]:
+    ) -> dict[str, dict]:
         """
         Обходит сайт в ширину, начиная со start_urls.
 
@@ -132,7 +132,7 @@ class AsyncCrawler:
         :param include_patterns: регулярки; если заданы, ссылка должна совпасть хотя бы с одной
         :param exclude_patterns: регулярки; совпавшие ссылки отбрасываются
         :param progress_every:   писать прогресс в лог через каждые N завершённых страниц
-        :return: множество успешно обработанных URL (то же, что self.processed_urls)
+        :return: {url: результат парсинга страницы} — копия self.processed_urls
         """
         if max_pages < 1:
             raise ValueError("max_pages должен быть больше 0")
@@ -157,11 +157,11 @@ class AsyncCrawler:
             "Старт обхода: %s стартовых URL, max_pages=%s, max_depth=%s", len(start_urls), max_pages, self.max_depth
         )
 
-        def finish(url: str, error: Optional[str] = None) -> None:
-            """Отметить страницу завершённой и при необходимости вывести прогресс."""
+        def finish(url: str, page: Optional[dict] = None, error: Optional[str] = None) -> None:
+            """Отметить страницу завершённой (с результатом парсинга или ошибкой) и вывести прогресс."""
             if error is None:
                 queue.mark_processed(url)
-                self.processed_urls.add(url)
+                self.processed_urls[url] = page or {}
             else:
                 queue.mark_failed(url, error)
                 self.failed_urls[url] = error
@@ -172,7 +172,7 @@ class AsyncCrawler:
         async def handle(url: str) -> None:
             result = await self.fetch(url)
             if not result.ok:
-                finish(url, result.error or "unknown error")
+                finish(url, error=result.error or "unknown error")
                 return
 
             page = await self.parser.parse_html(result.content, url)
@@ -182,7 +182,7 @@ class AsyncCrawler:
                 for link in page.get("links", []):
                     if url_filter.allows(link):
                         queue.add_url(link, priority=-(depth + 1), depth=depth + 1)
-            finish(url)
+            finish(url, page=page)
 
         async def worker() -> None:
             while (url := await queue.get_next()) is not None:
@@ -194,7 +194,7 @@ class AsyncCrawler:
                     await handle(url)
                 except Exception as error:  # ошибка парсинга не должна останавливать воркер
                     logger.exception("Ошибка обработки %s", url)
-                    finish(url, f"{type(error).__name__}: {error}")
+                    finish(url, error=f"{type(error).__name__}: {error}")
 
         workers = [asyncio.create_task(worker()) for _ in range(min(self.max_concurrent, max_pages))]
         try:
@@ -220,7 +220,11 @@ class AsyncCrawler:
             elapsed,
             self.crawl_stats["pages_per_second"],
         )
+<<<<<<< HEAD
         return self.processed_urls.copy()
+=======
+        return dict(self.processed_urls)
+>>>>>>> 40ba0b5c62f8c3110d81f0de6321481174311ecb
 
     def _log_progress(self, queue: CrawlerQueue, started: float, max_pages: int) -> None:
         stats = queue.get_stats()

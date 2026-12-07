@@ -1,11 +1,14 @@
 """День 3: обход сайта с очередью, фильтром URL, лимитами на домен и прогрессом.
 
 quotes.toscrape.com — учебный сайт, созданный специально для тренировки краулеров.
+Результаты парсинга всех обработанных страниц сохраняются в demo/output/day3_pages.json.
 Запуск: python demo/demo_day3.py
 """
 
 import asyncio
+import json
 import logging
+from pathlib import Path
 
 from async_crawler import AsyncCrawler
 
@@ -16,11 +19,20 @@ MAX_PAGES = 30
 MAX_DEPTH = 2
 EXCLUDE = [r"/login", r"/static/"]  # служебные страницы не нужны
 
+OUTPUT_FILE = Path(__file__).parent / "output" / "day3_pages.json"
+
+
+def save_pages(pages: dict[str, dict], path: Path) -> None:
+    """Сохранить {url: результат парсинга} в JSON (кириллица — как есть, а не \\uXXXX)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as file:
+        json.dump(pages, file, ensure_ascii=False, indent=2)
+
 
 async def main() -> None:
     crawler = AsyncCrawler(max_concurrent=5, per_domain=3, max_depth=MAX_DEPTH, headers=HEADERS)
     try:
-        await crawler.crawl(
+        pages = await crawler.crawl(
             START_URLS,
             max_pages=MAX_PAGES,
             same_domain_only=True,
@@ -30,6 +42,8 @@ async def main() -> None:
     finally:
         await crawler.close()
 
+    save_pages(pages, OUTPUT_FILE)
+
     stats = crawler.crawl_stats
     print("\n=== Итог ===")
     print(f"Взято в работу:     {stats['visited']} (лимит {MAX_PAGES}, глубина {MAX_DEPTH})")
@@ -38,9 +52,13 @@ async def main() -> None:
     print(f"Осталось в очереди: {stats['queued_left']}")
     print(f"Время:              {stats['elapsed']:.2f} с ({stats['pages_per_second']:.1f} стр/с)")
 
-    print("\nПервые обработанные страницы:")
-    for url in sorted(crawler.processed_urls)[:10]:
-        print("  ", url)
+    print("\nПервые обработанные страницы (заголовок, ссылок, символов текста):")
+    for url in sorted(pages)[:10]:
+        page = pages[url]
+        print(f"   {url}")
+        print(f"      {page['title']!r}, ссылок: {len(page['links'])}, текст: {len(page['text'])} симв.")
+
+    print(f"\nРезультаты парсинга {len(pages)} страниц сохранены в {OUTPUT_FILE}")
 
     if crawler.failed_urls:
         print("\nОшибки:")
