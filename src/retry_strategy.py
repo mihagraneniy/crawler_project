@@ -1,12 +1,3 @@
-"""Повторы с экспоненциальным backoff (день 5).
-
-    strategy = RetryStrategy(max_retries=3, backoff_factor=2.0, retry_on=[TransientError, NetworkError])
-    page = await strategy.execute_with_retry(fetch_or_raise, url)
-
-func должна сигнализировать об ошибке исключением: стратегия видит только исключения.
-Функция, которая «проглатывает» ошибку и возвращает "" (как AsyncCrawler.fetch_url), для неё всегда успешна.
-"""
-
 import asyncio
 from collections.abc import Awaitable, Callable
 from typing import Any
