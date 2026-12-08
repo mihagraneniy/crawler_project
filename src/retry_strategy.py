@@ -1,7 +1,10 @@
-"""Повторы с экспоненциальным backoff (день 5, шаг 2).
+"""Повторы с экспоненциальным backoff (день 5).
 
-КАРКАС: сигнатуры и докстринги готовы, тела — ваша задача (ищите TODO).
-Проверка: python -m pytest tests/test_retry_strategy.py -v
+    strategy = RetryStrategy(max_retries=3, backoff_factor=2.0, retry_on=[TransientError, NetworkError])
+    page = await strategy.execute_with_retry(fetch_or_raise, url)
+
+func должна сигнализировать об ошибке исключением: стратегия видит только исключения.
+Функция, которая «проглатывает» ошибку и возвращает "" (как AsyncCrawler.fetch_url), для неё всегда успешна.
 """
 
 import asyncio
@@ -22,6 +25,7 @@ class RetryStrategy:
 
     Ошибки не из retry_on (например, PermanentError) пробрасываются сразу, без повторов.
     Когда попытки кончились, пробрасывается последняя ошибка.
+    Состояния между вызовами нет: одну стратегию можно использовать для многих URL одновременно.
     """
 
     def __init__(
@@ -39,23 +43,29 @@ class RetryStrategy:
         :param base_delay:     пауза перед первым повтором, с (>= 0)
         :param max_delay:      верхняя граница паузы, с (>= 0)
         """
-        # TODO 1: проверки — ValueError с именем параметра в сообщении, если:
-        #   max_retries < 0, backoff_factor < 1, base_delay < 0, max_delay < 0
-        # TODO 2: сохранить параметры в одноимённые атрибуты.
-        #   self.retry_on — кортеж: tuple(retry_on) или DEFAULT_RETRY_ON, если retry_on is None.
-        #   Почему кортеж, а не список? Подсказка: что принимает isinstance вторым аргументом
-        #   и что будет, если кто-то снаружи изменит переданный список?
-        raise NotImplementedError
+        if max_retries < 0:
+            raise ValueError("max_retries не может быть отрицательным")
+        if backoff_factor < 1:
+            raise ValueError("backoff_factor должен быть не меньше 1")
+        if base_delay < 0:
+            raise ValueError("base_delay не может быть отрицательным")
+        if max_delay < 0:
+            raise ValueError("max_delay не может быть отрицательным")
+
+        self.max_retries = max_retries
+        self.backoff_factor = backoff_factor
+        self.base_delay = base_delay
+        self.max_delay = max_delay
+        # кортеж: его принимает isinstance, и это своя копия — изменение переданного списка нас не заденет
+        self.retry_on: tuple[type[BaseException], ...] = DEFAULT_RETRY_ON if retry_on is None else tuple(retry_on)
 
     def get_delay(self, attempt: int) -> float:
         """Пауза перед повтором номер attempt (0 — первый повтор)."""
-        # TODO 3: формула из докстринга класса (вспомните backoff_delay из rate_limiter.py)
-        raise NotImplementedError
+        return min(self.base_delay * self.backoff_factor**attempt, self.max_delay)
 
     def should_retry(self, error: BaseException, attempt: int) -> bool:
         """Повторять ли после ошибки error, если уже сделано attempt повторов."""
-        # TODO 4: ошибка подходит по типу (isinstance) И повторы ещё не кончились
-        raise NotImplementedError
+        return isinstance(error, self.retry_on) and attempt < self.max_retries
 
     async def execute_with_retry(
         self,
@@ -66,19 +76,20 @@ class RetryStrategy:
         """
         Вызывает await func(*args, **kwargs); при ошибке из retry_on ждёт get_delay() и повторяет.
 
+        Передаётся функция, а не готовая корутина: корутину можно await-нуть только один раз,
+        а для повтора нужен новый вызов func(*args, **kwargs).
+
         :return: результат первой успешной попытки
         :raises: ошибку не из retry_on — сразу; ошибку из retry_on — когда попытки кончились
         """
-        # TODO 5: цикл по attempt = 0, 1, 2, …
-        #   try:   return await func(*args, **kwargs)
-        #   except Exception as error:
-        #       если не should_retry(error, attempt) → пробросить (голый raise сохраняет traceback)
-        #       иначе → await asyncio.sleep(self.get_delay(attempt))
-        #
-        # Важно: передавайте именно ФУНКЦИЮ и аргументы, а не готовую корутину.
-        # Корутину func(url) можно await-нуть только один раз — повторить её нельзя.
-        #
-        # Вопрос: почему except Exception, а не except BaseException? Что будет с отменой задачи
-        # (asyncio.CancelledError) во время паузы?
-        _ = asyncio  # уберите эту строку, когда используете asyncio.sleep
-        raise NotImplementedError
+        attempt = 0
+        while True:
+            try:
+                return await func(*args, **kwargs)
+            # Exception, а не BaseException: asyncio.CancelledError (BaseException) пролетает мимо,
+            # и отмена задачи не превращается в «ещё одну попытку»
+            except Exception as error:
+                if not self.should_retry(error, attempt):
+                    raise  # голый raise: та же ошибка с исходным traceback
+                await asyncio.sleep(self.get_delay(attempt))
+                attempt += 1
