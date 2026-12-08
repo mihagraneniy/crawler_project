@@ -16,6 +16,7 @@ src/                     код
 ├── errors.py            CrawlerError, TransientError, PermanentError, NetworkError, ParseError, classify_* (день 5)
 ├── retry_strategy.py    RetryStrategy, RetryPolicy, RetryStats — повторы с backoff и статистика (день 5)
 ├── circuit_breaker.py   CircuitBreaker — временная блокировка домена с ошибками подряд (день 5)
+├── storage.py           DataStorage, JSONStorage, CSVStorage, SQLiteStorage, make_record — сохранение (день 6)
 └── mosgorsud/
     └── url_builder.py   MosGorsudUrlBuilder — URL поиска на mos-gorsud.ru
 demo/                    демонстрационные скрипты
@@ -23,7 +24,8 @@ demo/                    демонстрационные скрипты
 ├── demo_day2.py         загрузка и парсинг страниц со статистикой
 ├── demo_day3.py         обход сайта с глубиной, лимитами и прогрессом
 ├── demo_day4.py         robots.txt и вежливый обход с метриками
-└── demo_day5.py         ошибки и повторы на локальном «капризном» сайте, отчёт об ошибках
+├── demo_day5.py         ошибки и повторы на локальном «капризном» сайте, отчёт об ошибках
+└── demo_day6.py         обход с сохранением в SQLite, экспорт в JSON/CSV, замер буферизации, чтение
 tests/                   pytest
 .github/                 CI (GitHub Actions)
 pyproject.toml           зависимости и настройки ruff, mypy, pytest, coverage
@@ -47,6 +49,7 @@ python demo/demo_day2.py
 python demo/demo_day3.py
 python demo/demo_day4.py
 python demo/demo_day5.py
+python demo/demo_day6.py
 ```
 
 ## Обход сайта (день 3)
@@ -151,6 +154,41 @@ page = await retry_strategy.execute_with_retry(crawler.fetch_or_raise, "https://
 - Если `retry_strategy` не передан, он собирается из `max_retries`, `retry_base_delay`, `retry_max_delay` (как в дне 4) с правилами: 429 — пауза ×3, 500 — не больше 2 повторов. По умолчанию `max_retries=0` — повторов нет.
 
 **Результаты:** `crawler.error_details` — `{url: {"type", "error", "status", "attempts", "elapsed"}}`; `crawl_stats["errors"]` — ошибки по типам (каждая неудачная попытка), `retries`, `successful_retries`, `avg_retry_time` (среднее время на повтор), `permanent_errors` (`{url: ошибка}`), срабатывания circuit breaker. Демо сохраняет всё это в `demo/output/day5_errors.json`.
+
+## Сохранение данных (день 6)
+
+```python
+from storage import CSVStorage, JSONStorage, SQLiteStorage
+
+crawler = AsyncCrawler(max_depth=1, storage=SQLiteStorage("crawler.db", batch_size=20))
+try:
+    await crawler.crawl(["https://quotes.toscrape.com/"], max_pages=30)
+finally:
+    await crawler.close()          # закроет и хранилище (остаток буфера запишется)
+print(crawler.crawl_stats["storage"])   # {"saved": 30, "errors": 0}
+
+# хранилище можно использовать и отдельно
+async with JSONStorage("results.jsonl") as storage:
+    await storage.save(record)
+records = await JSONStorage("results.jsonl").read_all()
+```
+
+**Стандартная запись** (`make_record`): `{url, title, text, links, metadata, crawled_at, status_code, content_type}`.
+`crawled_at` — ISO-строка в UTC, `content_type` — без параметров (`text/html`), берётся из ответа (`FetchResult.content_type`).
+
+| Хранилище | Формат | Особенности |
+|---|---|---|
+| `JSONStorage(path, indent=None)` | JSON Lines: запись = строка | файл дописывается; при падении теряется максимум последняя строка; `indent=2` — блоки с отступами; `read_all()` читает оба вида |
+| `CSVStorage(path, fields=None, encoding="utf-8", delimiter=",")` | CSV | колонки — `fields` или ключи первой записи, при дозаписи — из заголовка файла; списки/словари — JSON в ячейке; кавычки, запятые, переводы строк экранирует `csv`; `utf-8-sig` — для Excel, `cp1251` — для старых программ |
+| `SQLiteStorage(path, table="pages")` | SQLite (aiosqlite) | `init_db()` создаёт таблицу и индексы по `crawled_at` и `status_code` (по `url` — UNIQUE); пакет — один `executemany` и один commit; тот же `url` обновляет строку (upsert); чтение — `count()`, `get(url)`, `fetch_all(limit)` |
+
+**Как устроено:**
+- Все три наследуют `BufferedStorage`: `save()` кладёт запись в буфер, при `batch_size` записях `flush()` пишет их **одним пакетом**. Запись — через `aiofiles`/`aiosqlite`, event loop не блокируется. `asyncio.Lock` не даёт двум пакетам писаться одновременно.
+- **Ошибки записи**: сбой ввода-вывода (`OSError`, `sqlite3.Error`) → `StorageError` и повтор через `RetryStrategy` (`retries`, `retry_delay`). Записи удаляются из буфера только после успешной записи: при неудаче они остаются и уходят со следующим `flush()` — без потерь и дублей. Ошибки в коде (`TypeError`) не повторяются.
+- **В краулере**: каждая успешная страница сохраняется сразу после обработки; ошибка сохранения логируется и считается в `crawl_stats["storage"]["errors"]`, но обход не останавливает. `crawl()` в конце вызывает `flush()`, `close()` закрывает хранилище.
+- **Статистика хранилища**: `storage.stats` — `saved`, `flushes`, `errors` (каждая неудачная попытка), `write_time`.
+
+Своё хранилище — подкласс `DataStorage` (методы `save`, `close`, по желанию `flush`) или `BufferedStorage` (только `_write_batch`).
 
 ## Проверки локально
 
