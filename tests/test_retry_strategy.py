@@ -243,7 +243,7 @@ async def test_delays_follow_get_delay(monkeypatch):
     strategy = RetryStrategy(max_retries=3)
     asked: list[int] = []
 
-    def spy(attempt: int) -> float:
+    def spy(attempt: int, error=None) -> float:  # с шага 3 get_delay получает и ошибку
         asked.append(attempt)
         return 0.0
 
@@ -256,7 +256,7 @@ async def test_delays_follow_get_delay(monkeypatch):
 async def test_no_delay_before_first_try_and_after_last(monkeypatch):
     strategy = RetryStrategy(max_retries=1)
     asked: list[int] = []
-    monkeypatch.setattr(strategy, "get_delay", lambda attempt: asked.append(attempt) or 0.0)
+    monkeypatch.setattr(strategy, "get_delay", lambda attempt, error=None: asked.append(attempt) or 0.0)
 
     with pytest.raises(TransientError):
         await strategy.execute_with_retry(Flaky(transient(), transient()))
