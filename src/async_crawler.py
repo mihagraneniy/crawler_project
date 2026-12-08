@@ -1,7 +1,7 @@
 import asyncio
 import logging
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Optional
 
@@ -22,6 +22,7 @@ from rate_limiter import RateLimiter
 from retry_strategy import RetryPolicy, RetryStrategy
 from robots_parser import RobotsParser
 from semaphore_manager import SemaphoreManager
+from storage import DataStorage, make_record
 from url_filter import UrlFilter, get_domain
 
 # Настройка вывода логов (logging.basicConfig) делается в точке запуска — в demo-скриптах
@@ -48,6 +49,7 @@ class FetchResult:
     retryable: bool = False  # ошибка временная (тип из retry_on стратегии): 429, 5xx, таймаут, сеть
     retry_after: Optional[float] = None  # заголовок Retry-After (секунды), если сервер его прислал
     error_type: Optional[str] = None  # класс ошибки: TransientError, PermanentError, NetworkError…
+    content_type: Optional[str] = None  # "text/html" — без "; charset=…" (response.content_type); None — нет ответа
 
     @property
     def ok(self) -> bool:
@@ -99,6 +101,17 @@ class AsyncCrawler:
         connect_timeout, read_timeout, total_timeout: таймауты запроса, с;
         timeout_factor: во сколько раз растут таймауты с каждым повтором (1 — не растут).
 
+    Сохранение (день 6, именованный):
+        storage: DataStorage (JSONStorage, CSVStorage, SQLiteStorage…) — каждая успешная страница
+            сохраняется стандартной записью (storage.make_record); ошибки записи логируются
+            и считаются, но обход не останавливают. crawl() в конце вызывает storage.flush(),
+            close() закрывает хранилище.
+
+    Наблюдение (день 7, именованный):
+        on_result: функция, которую fetch() вызывает с каждым FetchResult (успех, ошибка, robots.txt) —
+            так CrawlerStats собирает статистику, не залезая внутрь краулера;
+        active_tasks: сколько страниц обрабатывается прямо сейчас (для прогресс-бара).
+
     После crawl() результаты последнего обхода лежат в атрибутах:
         visited_urls:   все URL, взятые в работу;
         processed_urls: {url: результат HTMLParser.parse_html} для успешно загруженных и распарсенных;
@@ -138,6 +151,8 @@ class AsyncCrawler:
         read_timeout: Optional[float] = None,
         total_timeout: Optional[float] = None,
         timeout_factor: float = 1.5,
+        storage: Optional[DataStorage] = None,
+        on_result: Optional[Callable[[FetchResult], None]] = None,
     ):
         """
         :param max_concurrent:      сколько запросов всего выполняется одновременно
@@ -160,6 +175,8 @@ class AsyncCrawler:
         :param read_timeout:        таймаут чтения ответа, с (по умолчанию TIMEOUTS["sock_read"])
         :param total_timeout:       общий таймаут запроса, с (по умолчанию TIMEOUTS["total"])
         :param timeout_factor:      множитель таймаутов на каждый повтор (>= 1): 1.5 → ×1, ×1.5, ×2.25…
+        :param storage:             куда сохранять страницы в crawl(); None — только в processed_urls
+        :param on_result:           вызывается с каждым FetchResult из fetch() (статистика, день 7)
         """
         if max_concurrent < 1:
             raise ValueError("max_concurrent должен быть больше 0")
@@ -217,6 +234,15 @@ class AsyncCrawler:
         self.retry_max_delay = retry_max_delay
         self.circuit_breaker = circuit_breaker
         self.metrics = FetchMetrics()
+
+        # день 6: сохранение результатов
+        self.storage = storage
+        self.storage_saved = 0  # успешных storage.save() за последний crawl()
+        self.storage_errors = 0  # неудачных сохранений (после всех повторов хранилища)
+
+        # день 7: наблюдение за обходом
+        self.on_result = on_result
+        self.active_tasks = 0  # страниц в обработке прямо сейчас (меняет worker() в crawl)
 
         # результаты последнего crawl()
         self.visited_urls: set[str] = set()
@@ -323,6 +349,8 @@ class AsyncCrawler:
         self.error_details = {}
         self.metrics = FetchMetrics()
         self.retry_strategy.stats.reset()
+        self.storage_saved = 0
+        self.storage_errors = 0
         started = time.perf_counter()
         logger.info(
             "Старт обхода: %s стартовых URL, max_pages=%s, max_depth=%s", len(start_urls), max_pages, self.max_depth
@@ -365,6 +393,10 @@ class AsyncCrawler:
                     if url_filter.allows(link):
                         queue.add_url(link, priority=-(depth + 1), depth=depth + 1)
             finish(url, page=page)
+            # автосохранение ПОСЛЕ finish: страница уже в processed_urls, и даже если запись упадёт,
+            # результат обхода не потеряется; ссылки уже в очереди — другие воркеры не ждут записи
+            if self.storage is not None:
+                await self._store_page(url, page, result)
 
         async def worker() -> None:
             while (url := await queue.get_next()) is not None:
@@ -372,11 +404,16 @@ class AsyncCrawler:
                 self.visited_urls.add(url)
                 if len(self.visited_urls) >= max_pages:
                     queue.stop()  # ждущие воркеры получат None, новых URL никто не возьмёт
+                # активные задачи — для прогресс-бара; уменьшаем в finally, чтобы счётчик
+                # не «утёк» при ошибке или отмене
+                self.active_tasks += 1
                 try:
                     await handle(url)
                 except Exception as error:  # ошибка парсинга не должна останавливать воркер
                     logger.exception("Ошибка обработки %s", url)
                     finish(url, error=f"{type(error).__name__}: {error}")
+                finally:
+                    self.active_tasks -= 1
 
         workers = [asyncio.create_task(worker()) for _ in range(min(self.max_concurrent, max_pages))]
         try:
@@ -384,6 +421,15 @@ class AsyncCrawler:
         finally:
             for task in workers:  # при отмене crawl() или неожиданной ошибке не оставляем «висящих» воркеров
                 task.cancel()
+
+        # дописать остаток буфера. flush, а не close: хранилище может понадобиться для следующего crawl();
+        # закрывает его AsyncCrawler.close() (или сам пользователь через async with)
+        if self.storage is not None:
+            try:
+                await self.storage.flush()
+            except Exception as error:  # ошибка записи не должна ронять crawl()
+                self.storage_errors += 1
+                logger.error("Ошибка сохранения (flush): %s", error)
 
         elapsed = time.perf_counter() - started
         self.crawl_stats = {
@@ -400,6 +446,7 @@ class AsyncCrawler:
             "avg_wait": self.metrics.avg_wait,
             "avg_response_time": self.metrics.avg_response_time,
             "errors": self.error_stats,
+            "storage": {"saved": self.storage_saved, "errors": self.storage_errors},
         }
         logger.info(
             "Обход завершён: обработано %s, ошибок %s, запрещено robots.txt %s, осталось в очереди %s, "
@@ -437,6 +484,23 @@ class AsyncCrawler:
         stats["circuit_breaker_trips"] = self.circuit_breaker.trips if self.circuit_breaker else 0
         stats["open_domains"] = self.circuit_breaker.open_domains if self.circuit_breaker else []
         return stats
+
+    async def _store_page(self, url: str, page: dict, result: FetchResult) -> None:
+        """Сохранить страницу в self.storage стандартной записью. Исключения наружу не выбрасывает (день 6)."""
+        if self.storage is None:
+            return
+        record = make_record(url, page, status_code=result.status, content_type=result.content_type)
+        # Повторов здесь нет: BufferedStorage сам повторяет запись пакета (RetryStrategy внутри flush),
+        # а повтор save() снаружи положил бы запись в буфер второй раз.
+        # except Exception, а не только StorageError: обход важнее сохранения, даже баг в хранилище
+        # не должен останавливать воркеры. CancelledError — не Exception, отмена пройдёт.
+        try:
+            await self.storage.save(record)
+        except Exception as error:
+            self.storage_errors += 1
+            logger.error("Ошибка сохранения %s: %s", url, error)
+        else:
+            self.storage_saved += 1
 
     def _save_error(
         self, url: str, error: CrawlerError, attempts: int, elapsed: float, message: Optional[str] = None
@@ -490,6 +554,22 @@ class AsyncCrawler:
         """
         Загружает страницу и возвращает подробный результат. Исключения наружу не выбрасывает.
 
+        Каждый результат (успех, ошибка, запрет robots.txt) передаётся в on_result, если он задан.
+        У загрузки три выхода (robots.txt, circuit breaker, обычный), поэтому сама загрузка — в
+        _fetch_impl, а здесь — одна точка, через которую проходят все результаты.
+        """
+        result = await self._fetch_impl(url)
+        if self.on_result is not None:
+            try:
+                self.on_result(result)
+            except Exception:  # сбой статистики не должен ломать загрузку
+                logger.exception("Ошибка в on_result для %s", url)
+        return result
+
+    async def _fetch_impl(self, url: str) -> FetchResult:
+        """
+        Загрузка страницы без on_result (см. fetch).
+
         Порядок: robots.txt (если respect_robots) → circuit breaker (если задан) →
         retry_strategy.execute_with_retry(одна попытка). Попытка бросает классифицированную ошибку
         (TransientError, NetworkError, PermanentError), стратегия решает, повторять ли, и ждёт паузу.
@@ -513,7 +593,7 @@ class AsyncCrawler:
 
         attempts = 0
 
-        async def attempt() -> tuple[int, str]:
+        async def attempt() -> tuple[int, str, str]:
             nonlocal attempts
             timeout = self._timeout_for(attempts)
             attempts += 1
@@ -521,7 +601,7 @@ class AsyncCrawler:
 
         started = time.perf_counter()
         try:
-            status, content = await self.retry_strategy.execute_with_retry(attempt)
+            status, content, content_type = await self.retry_strategy.execute_with_retry(attempt)
         except CrawlerError as error:
             result = FetchResult(
                 url=url,
@@ -541,7 +621,9 @@ class AsyncCrawler:
                 else:
                     self.circuit_breaker.record_success(domain)
         else:
-            result = FetchResult(url=url, content=content, status=status, attempts=attempts)
+            result = FetchResult(
+                url=url, content=content, status=status, attempts=attempts, content_type=content_type
+            )
             result.elapsed = time.perf_counter() - started
             if self.circuit_breaker is not None:
                 self.circuit_breaker.record_success(domain)
@@ -555,11 +637,14 @@ class AsyncCrawler:
         Удобна для RetryStrategy: strategy.execute_with_retry(crawler.fetch_or_raise, url).
         (fetch_url для этого не годится — он «проглатывает» ошибки и возвращает "".)
         """
-        _, content = await self._fetch_once(url, self.timeout)
+        _, content, _ = await self._fetch_once(url, self.timeout)
         return content
 
-    async def _fetch_once(self, url: str, timeout: aiohttp.ClientTimeout) -> tuple[int, str]:
-        """Одна попытка: семафоры → пауза RateLimiter → HTTP-запрос → (статус, текст) или CrawlerError."""
+    async def _fetch_once(self, url: str, timeout: aiohttp.ClientTimeout) -> tuple[int, str, str]:
+        """Одна попытка: семафоры → пауза RateLimiter → HTTP-запрос → (статус, текст, content_type) или CrawlerError.
+
+        content_type — без параметров: "text/html", а не "text/html; charset=utf-8" (так его отдаёт aiohttp).
+        """
         async with self.semaphore_manager.acquire(url):
             # лимитер внутри семафора: иначе запросы, долго ждавшие слот, стартовали бы пачкой
             wait_started = time.perf_counter()
@@ -576,7 +661,7 @@ class AsyncCrawler:
                     response.raise_for_status()
                     content = await response.text()
                     logger.debug("Успешно загружено: %s (статус %s)", url, response.status)
-                    return response.status, content
+                    return response.status, content, response.content_type
             except Exception as error:  # CancelledError — не Exception, отмена пролетает мимо
                 crawler_error = classify_exception(error, url)
                 if isinstance(error, aiohttp.ClientResponseError):
@@ -601,6 +686,13 @@ class AsyncCrawler:
 
     async def close(self) -> None:
         self.robots.cancel_pending()
+        # хранилище: дописать буфер, закрыть файл/БД. Ошибку ловим, а не пробрасываем —
+        # сессию нужно закрыть в любом случае
+        if self.storage is not None:
+            try:
+                await self.storage.close()
+            except Exception as error:
+                logger.error("Ошибка при закрытии хранилища: %s", error)
         if self.session and not self.session.closed:
             await self.session.close()
             logger.info("HTTP-сессия закрыта")

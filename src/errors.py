@@ -6,7 +6,8 @@
     ├── NetworkError        сеть: отказ в соединении, DNS, обрыв — имеет смысл повторить
     ├── PermanentError      постоянные: 404, 403, 401… — повторять бесполезно
     ├── ParseError          страница загрузилась, но не разобралась
-    └── CircuitOpenError    домен временно заблокирован circuit breaker'ом
+    ├── CircuitOpenError    домен временно заблокирован circuit breaker'ом
+    └── StorageError        не удалось сохранить результаты (файл, база данных) — день 6
 
 classify_status / classify_exception не бросают, а возвращают ошибку нашего типа:
 бросает вызывающий код — `raise classify_exception(error, url) from error`.
@@ -54,6 +55,14 @@ class ParseError(CrawlerError):
 
 class CircuitOpenError(CrawlerError):
     """Домен временно заблокирован circuit breaker'ом: запрос не отправлялся."""
+
+
+class StorageError(CrawlerError):
+    """Ошибка сохранения результатов (нет доступа к файлу, диск полон, база заблокирована).
+
+    Хранилища (storage.py) оборачивают в неё OSError, sqlite3.Error и т. п.:
+    `raise StorageError(f"...: {error}", url=self.path) from error` — в url кладём путь к файлу.
+    """
 
 
 # HTTP-статусы, при которых имеет смысл повторить запрос

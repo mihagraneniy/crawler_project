@@ -16,6 +16,13 @@ src/                     код
 ├── errors.py            CrawlerError, TransientError, PermanentError, NetworkError, ParseError, classify_* (день 5)
 ├── retry_strategy.py    RetryStrategy, RetryPolicy, RetryStats — повторы с backoff и статистика (день 5)
 ├── circuit_breaker.py   CircuitBreaker — временная блокировка домена с ошибками подряд (день 5)
+├── storage.py           DataStorage, JSONStorage, CSVStorage, SQLiteStorage, make_record — сохранение (день 6)
+├── sitemap_parser.py    SitemapParser, parse_sitemap — sitemap.xml: индексы, gzip, поиск через robots.txt (день 7)
+├── crawler_stats.py     CrawlerStats — статистика обхода, экспорт в JSON и HTML-отчёт (день 7)
+├── crawler_config.py    CrawlerConfig, load_config — конфигурация из YAML/JSON и параметров CLI (день 7)
+├── logging_setup.py     setup_logging — консоль и файл с ротацией (день 7)
+├── progress_monitor.py  ProgressMonitor — прогресс-бар: процент, скорость, ETA, активные задачи (день 7)
+├── crawler.py           AdvancedCrawler и командная строка (день 7)
 └── mosgorsud/
     └── url_builder.py   MosGorsudUrlBuilder — URL поиска на mos-gorsud.ru
 demo/                    демонстрационные скрипты
@@ -23,7 +30,11 @@ demo/                    демонстрационные скрипты
 ├── demo_day2.py         загрузка и парсинг страниц со статистикой
 ├── demo_day3.py         обход сайта с глубиной, лимитами и прогрессом
 ├── demo_day4.py         robots.txt и вежливый обход с метриками
-└── demo_day5.py         ошибки и повторы на локальном «капризном» сайте, отчёт об ошибках
+├── demo_day5.py         ошибки и повторы на локальном «капризном» сайте, отчёт об ошибках
+├── demo_day6.py         обход с сохранением в SQLite, экспорт в JSON/CSV, замер буферизации, чтение
+└── demo_day7.py         AdvancedCrawler по config.example.yaml: прогресс-бар, SQLite, HTML/JSON-отчёты
+benchmarks/benchmark.py  производительность: sync против async, память, 100/500/1000 страниц
+config.example.yaml      пример конфигурации со всеми параметрами
 tests/                   pytest
 .github/                 CI (GitHub Actions)
 pyproject.toml           зависимости и настройки ruff, mypy, pytest, coverage
@@ -47,6 +58,10 @@ python demo/demo_day2.py
 python demo/demo_day3.py
 python demo/demo_day4.py
 python demo/demo_day5.py
+python demo/demo_day6.py
+python demo/demo_day7.py
+python src/crawler.py --help
+python benchmarks/benchmark.py --sizes 100
 ```
 
 ## Обход сайта (день 3)
@@ -151,6 +166,82 @@ page = await retry_strategy.execute_with_retry(crawler.fetch_or_raise, "https://
 - Если `retry_strategy` не передан, он собирается из `max_retries`, `retry_base_delay`, `retry_max_delay` (как в дне 4) с правилами: 429 — пауза ×3, 500 — не больше 2 повторов. По умолчанию `max_retries=0` — повторов нет.
 
 **Результаты:** `crawler.error_details` — `{url: {"type", "error", "status", "attempts", "elapsed"}}`; `crawl_stats["errors"]` — ошибки по типам (каждая неудачная попытка), `retries`, `successful_retries`, `avg_retry_time` (среднее время на повтор), `permanent_errors` (`{url: ошибка}`), срабатывания circuit breaker. Демо сохраняет всё это в `demo/output/day5_errors.json`.
+
+## Сохранение данных (день 6)
+
+```python
+from storage import CSVStorage, JSONStorage, SQLiteStorage
+
+crawler = AsyncCrawler(max_depth=1, storage=SQLiteStorage("crawler.db", batch_size=20))
+try:
+    await crawler.crawl(["https://quotes.toscrape.com/"], max_pages=30)
+finally:
+    await crawler.close()          # закроет и хранилище (остаток буфера запишется)
+print(crawler.crawl_stats["storage"])   # {"saved": 30, "errors": 0}
+
+# хранилище можно использовать и отдельно
+async with JSONStorage("results.jsonl") as storage:
+    await storage.save(record)
+records = await JSONStorage("results.jsonl").read_all()
+```
+
+**Стандартная запись** (`make_record`): `{url, title, text, links, metadata, crawled_at, status_code, content_type}`.
+`crawled_at` — ISO-строка в UTC, `content_type` — без параметров (`text/html`), берётся из ответа (`FetchResult.content_type`).
+
+| Хранилище | Формат | Особенности |
+|---|---|---|
+| `JSONStorage(path, indent=None)` | JSON Lines: запись = строка | файл дописывается; при падении теряется максимум последняя строка; `indent=2` — блоки с отступами; `read_all()` читает оба вида |
+| `CSVStorage(path, fields=None, encoding="utf-8", delimiter=",")` | CSV | колонки — `fields` или ключи первой записи, при дозаписи — из заголовка файла; списки/словари — JSON в ячейке; кавычки, запятые, переводы строк экранирует `csv`; `utf-8-sig` — для Excel, `cp1251` — для старых программ |
+| `SQLiteStorage(path, table="pages")` | SQLite (aiosqlite) | `init_db()` создаёт таблицу и индексы по `crawled_at` и `status_code` (по `url` — UNIQUE); пакет — один `executemany` и один commit; тот же `url` обновляет строку (upsert); чтение — `count()`, `get(url)`, `fetch_all(limit)` |
+
+**Как устроено:**
+- Все три наследуют `BufferedStorage`: `save()` кладёт запись в буфер, при `batch_size` записях `flush()` пишет их **одним пакетом**. Запись — через `aiofiles`/`aiosqlite`, event loop не блокируется. `asyncio.Lock` не даёт двум пакетам писаться одновременно.
+- **Ошибки записи**: сбой ввода-вывода (`OSError`, `sqlite3.Error`) → `StorageError` и повтор через `RetryStrategy` (`retries`, `retry_delay`). Записи удаляются из буфера только после успешной записи: при неудаче они остаются и уходят со следующим `flush()` — без потерь и дублей. Ошибки в коде (`TypeError`) не повторяются.
+- **В краулере**: каждая успешная страница сохраняется сразу после обработки; ошибка сохранения логируется и считается в `crawl_stats["storage"]["errors"]`, но обход не останавливает. `crawl()` в конце вызывает `flush()`, `close()` закрывает хранилище.
+- **Статистика хранилища**: `storage.stats` — `saved`, `flushes`, `errors` (каждая неудачная попытка), `write_time`.
+
+Своё хранилище — подкласс `DataStorage` (методы `save`, `close`, по желанию `flush`) или `BufferedStorage` (только `_write_batch`).
+
+## Полный краулер (день 7)
+
+**Командная строка** (после `pip install -e .` доступна и команда `crawler`):
+
+```
+python src/crawler.py --urls https://quotes.toscrape.com/ --max-pages 50 --output results.jsonl --report report.html
+python src/crawler.py --config config.yaml --max-pages 10          # файл + переопределение
+python src/crawler.py --sitemap https://example.com/sitemap.xml --max-depth 0 --output pages.db
+```
+
+| Параметр | Что делает |
+|---|---|
+| `--urls URL...` / `--sitemap URL...` / `--use-sitemap` | стартовые URL; адреса sitemap.xml; найти sitemap самому (robots.txt → `/sitemap.xml`) |
+| `--max-pages`, `--max-depth`, `--max-concurrent` | объём обхода и параллельность |
+| `--rate-limit RPS`, `--respect-robots` / `--no-respect-robots` | вежливость |
+| `--output FILE` | сохранение; формат по расширению: `.json`/`.jsonl`, `.csv`, `.db`/`.sqlite` |
+| `--config FILE` | YAML/JSON-конфигурация (пример — `config.example.yaml`) |
+| `--report FILE`, `--stats-json FILE` | HTML-отчёт и статистика в JSON |
+| `--log-level`, `--log-file`, `--no-progress` | логирование и прогресс-бар |
+
+Коды выхода: `0` — успех, `2` — ошибка параметров или конфига, `130` — прервано Ctrl+C.
+
+**Из кода:**
+
+```python
+from crawler import AdvancedCrawler
+
+async with AdvancedCrawler.from_config("config.yaml", max_pages=30) as crawler:
+    await crawler.crawl()
+    print(crawler.get_stats())
+    crawler.export_to_html_report("report.html")
+```
+
+**Как устроено:**
+- **Конфигурация** (`crawler_config.py`): dataclass-ы `CrawlerConfig`, `StorageConfig`, `LoggingConfig`. Приоритет: значения по умолчанию < файл < CLI. YAML читается через `yaml.safe_load` (обычный `load` умеет создавать Python-объекты из файла). Неизвестный ключ (опечатка) и неверное значение — `ValueError` с именем поля. `with_overrides()` возвращает копию; `None` значит «не указан, берём из файла».
+- **Sitemap** (`sitemap_parser.py`): `<urlset>` даёт страницы, `<sitemapindex>` раскрывается рекурсивно. От циклов защищает множество `seen`, от слишком глубоких индексов `max_depth`. Gzip распознаётся по первым байтам, а не по расширению. Ошибки не прерывают разбор: битый или недоступный файл попадает в `parser.errors`, остальные обрабатываются. URL из sitemap становятся стартовыми.
+- **Статистика** (`crawler_stats.py`): `AsyncCrawler(on_result=...)` вызывает функцию для каждого `FetchResult`, `CrawlerStats.record_result` считает успешные, ошибки, запреты robots.txt, статус-коды, домены, время ответа и типы ошибок. HTML-отчёт — один файл без JavaScript и внешних библиотек: карточки, таблицы, графики-полоски на CSS; всё, что пришло из сети, экранируется (`html.escape`).
+- **Прогресс** (`progress_monitor.py`): раз в секунду строка перерисовывается через `\r`. Скорость считается по скользящему окну последних замеров, поэтому ETA реагирует на замедление сайта. Число активных задач берётся из `AsyncCrawler.active_tasks`.
+- **Логирование** (`logging_setup.py`): консоль на уровне `INFO`, файл на `DEBUG` с ротацией (`RotatingFileHandler`, utf-8). Повторный вызов `setup_logging` не дублирует строки.
+- **Бенчмарк** (`benchmarks/benchmark.py`) поднимает локальный сайт с задержкой ответа и сравнивает синхронный обход (urllib) с `AsyncCrawler` при `max_concurrent` 1, 10 и 50. Он замеряет время, страниц в секунду и пик памяти (`tracemalloc`) и в конце выводит узкие места.
 
 ## Проверки локально
 
