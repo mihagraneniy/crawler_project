@@ -1,8 +1,4 @@
-# ruff: noqa: F401
-# ↑ каркас: часть импортов нужна только в TODO — удалите эти две строки, когда допишете
 """Загрузка и разбор sitemap.xml (день 7).
-
-КАРКАС: всё, что помечено TODO, нужно дописать. Спецификация — tests/test_sitemap_parser.py.
 
 Два вида sitemap (https://www.sitemaps.org/protocol.html):
 
@@ -22,7 +18,6 @@ import gzip
 import logging
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
-from typing import Optional
 from urllib.parse import urljoin, urlsplit
 
 import aiohttp
@@ -31,6 +26,7 @@ logger = logging.getLogger(__name__)
 
 SITEMAP_NS = "http://www.sitemaps.org/schemas/sitemap/0.9"
 GZIP_MAGIC = b"\x1f\x8b"  # первые байты любого gzip-файла
+CHILD_TAGS = {"urlset": "url", "sitemapindex": "sitemap"}  # корневой тег → тег элементов списка
 
 
 @dataclass
@@ -54,26 +50,43 @@ def parse_sitemap(content: str | bytes) -> SitemapEntries:
 
     :raises ValueError: если это не XML
     """
-    # TODO 1. try: root = ET.fromstring(content)
-    #         except ET.ParseError as error: raise ValueError(f"Некорректный XML sitemap: {error}") from error
-    #         ET.fromstring принимает и str, и bytes (bytes — с учётом encoding из <?xml ...?>).
-    # TODO 2. kind = _local_name(root.tag)   — "urlset" или "sitemapindex"
-    #         child_name = {"urlset": "url", "sitemapindex": "sitemap"}.get(kind) — иначе return SitemapEntries()
-    # TODO 3. Пройти по детям root с локальным именем child_name; у каждого найти дочерний
-    #         элемент с локальным именем "loc", взять (loc.text or "").strip(); пустые пропустить.
-    #         (Проще всего: for child in root: if _local_name(child.tag) == child_name:
-    #                         for sub in child: if _local_name(sub.tag) == "loc": ...)
-    # TODO 4. Вернуть SitemapEntries(urls=locs) для urlset или SitemapEntries(sitemaps=locs) для индекса.
-    raise NotImplementedError("TODO: parse_sitemap")
+    try:
+        # принимает str и bytes; у bytes кодировка берётся из <?xml ... encoding="..."?>
+        root = ET.fromstring(content)
+    except ET.ParseError as error:
+        raise ValueError(f"Некорректный XML sitemap: {error}") from error
+
+    kind = _local_name(root.tag)
+    child_name = CHILD_TAGS.get(kind)
+    if child_name is None:
+        return SitemapEntries()
+
+    locs = []
+    for child in root:
+        if _local_name(child.tag) != child_name:
+            continue
+        for sub in child:
+            if _local_name(sub.tag) == "loc":
+                loc = (sub.text or "").strip()
+                if loc:
+                    locs.append(loc)
+
+    if kind == "urlset":
+        return SitemapEntries(urls=locs)
+    return SitemapEntries(sitemaps=locs)
 
 
 def sitemaps_from_robots(robots_text: str, base_url: str = "") -> list[str]:
     """Адреса из строк 'Sitemap: <url>' в robots.txt (регистр 'Sitemap' не важен; относительные — от base_url)."""
-    # TODO: для каждой строки: отрезать комментарий (# ...), strip;
-    #       если строка (без учёта регистра) начинается с "sitemap:" — взять часть после первого ":", strip;
-    #       непустую — urljoin(base_url, value) и добавить (без дублей, порядок сохранить).
-    #       (urllib.robotparser умеет site_maps(), но только после разбора всего файла и без base_url.)
-    raise NotImplementedError("TODO: sitemaps_from_robots")
+    found: dict[str, None] = {}  # упорядоченное множество: без дублей, порядок сохранён
+    for raw_line in robots_text.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line.lower().startswith("sitemap:"):
+            continue
+        value = line.split(":", 1)[1].strip()
+        if value:
+            found.setdefault(urljoin(base_url, value))
+    return list(found)
 
 
 class SitemapParser:
@@ -85,12 +98,12 @@ class SitemapParser:
 
     def __init__(
         self,
-        session: Optional[aiohttp.ClientSession] = None,
+        session: aiohttp.ClientSession | None = None,
         *,
         max_depth: int = 3,
         max_urls: int = 50_000,
         timeout: float = 30.0,
-        headers: Optional[dict] = None,
+        headers: dict | None = None,
     ) -> None:
         """
         :param session:   готовая сессия aiohttp (например, краулера); None — создать свою при первом запросе
@@ -133,50 +146,72 @@ class SitemapParser:
 
         Повторные вызовы независимы: errors и fetched очищаются в начале.
         """
-        # TODO 1. self.errors = {}; self.fetched = []
-        # TODO 2. urls: dict[str, None] = {}  — dict как «упорядоченное множество»: без дублей, порядок сохранён
-        #         seen: set[str] = set()       — какие sitemap уже обработаны (защита от циклов A → B → A)
-        # TODO 3. await self._collect(sitemap_url, depth=0, seen=seen, urls=urls)
-        # TODO 4. logger.info("Sitemap %s: %s URL из %s файлов", sitemap_url, len(urls), len(self.fetched))
-        #         return list(urls)
-        raise NotImplementedError("TODO: SitemapParser.fetch_sitemap")
+        self.errors = {}
+        self.fetched = []
+        urls: dict[str, None] = {}  # dict как «упорядоченное множество»
+        seen: set[str] = set()  # уже обработанные sitemap — защита от циклов A → B → A
+        await self._collect(sitemap_url, depth=0, seen=seen, urls=urls)
+        logger.info("Sitemap %s: %s URL из %s файлов", sitemap_url, len(urls), len(self.fetched))
+        return list(urls)
 
     async def _collect(self, url: str, depth: int, seen: set[str], urls: dict[str, None]) -> None:
         """Загрузить один файл; страницы добавить в urls, вложенные sitemap обработать рекурсивно."""
-        # TODO 1. Если url in seen или len(urls) >= self.max_urls — return. Иначе seen.add(url).
-        # TODO 2. try:
-        #             content = await self._download(url)
-        #             entries = parse_sitemap(content)
-        #         except (aiohttp.ClientError, TimeoutError, ValueError, OSError, EOFError) as error:
-        #             self.errors[url] = f"{type(error).__name__}: {error}"
-        #             logger.warning("Sitemap %s не загружен: %s", url, self.errors[url])
-        #             return
-        #         (gzip.BadGzipFile — подкласс OSError; обрезанный gzip — EOFError)
-        # TODO 3. self.fetched.append(url)
-        # TODO 4. Страницы: for page in entries.urls: urls.setdefault(urljoin(url, page)); стоп при max_urls.
-        # TODO 5. Вложенные sitemap: если depth >= self.max_depth — logger.warning(...) и не идти глубже;
-        #         иначе для каждого: await self._collect(urljoin(url, child), depth + 1, seen, urls).
-        #         Последовательно, а не gather: sitemap обычно немного, а порядок URL остаётся предсказуемым.
-        #         (Если хочется параллельно — gather + отдельный dict на каждого ребёнка, потом склеить по порядку.)
-        raise NotImplementedError("TODO: SitemapParser._collect")
+        if url in seen or len(urls) >= self.max_urls:
+            return
+        seen.add(url)
+
+        try:
+            content = await self._download(url)
+            entries = parse_sitemap(content)
+        except (aiohttp.ClientError, TimeoutError, ValueError, OSError, EOFError) as error:
+            # gzip.BadGzipFile — подкласс OSError; обрезанный gzip — EOFError
+            self.errors[url] = f"{type(error).__name__}: {error}"
+            logger.warning("Sitemap %s не загружен: %s", url, self.errors[url])
+            return
+        self.fetched.append(url)
+
+        for page in entries.urls:
+            if len(urls) >= self.max_urls:
+                logger.warning("Sitemap: набрано %s URL (max_urls), остальные пропущены", self.max_urls)
+                return
+            urls.setdefault(urljoin(url, page))
+
+        if not entries.sitemaps:
+            return
+        if depth >= self.max_depth:
+            logger.warning(
+                "Sitemap %s: достигнута глубина %s, вложенных sitemap пропущено: %s",
+                url, depth, len(entries.sitemaps),
+            )
+            return
+        # последовательно, а не gather: sitemap обычно немного, а порядок URL остаётся предсказуемым
+        for child in entries.sitemaps:
+            await self._collect(urljoin(url, child), depth + 1, seen, urls)
 
     async def _download(self, url: str) -> bytes:
         """Скачать файл; распаковать gzip (по магическим байтам — расширению .gz верить нельзя)."""
-        # TODO 1. session = await self._get_session()
-        #         async with session.get(url, timeout=self.timeout) as response:
-        #             if response.status != 200:
-        #                 raise ValueError(f"HTTP {response.status}")
-        #             data = await response.read()   — байты, не text(): кодировку объявляет сам XML,
-        #                                              а gzip — вообще не текст
-        # TODO 2. if data[:2] == GZIP_MAGIC: data = gzip.decompress(data)
-        #         Почему по байтам: сервер может отдать .xml.gz уже распакованным (Content-Encoding: gzip
-        #         aiohttp распакует сам), а может — сжатым файлом с Content-Type application/x-gzip.
-        # TODO 3. return data
-        raise NotImplementedError("TODO: SitemapParser._download")
+        session = await self._get_session()
+        async with session.get(url, timeout=self.timeout) as response:
+            if response.status != 200:
+                raise ValueError(f"HTTP {response.status}")
+            # байты, а не text(): кодировку объявляет сам XML, а gzip — вообще не текст
+            data = await response.read()
+        # .xml.gz сервер может отдать уже распакованным (Content-Encoding: gzip — aiohttp распакует сам)
+        # или сжатым файлом (Content-Type: application/x-gzip), поэтому проверяем сами байты
+        if data[:2] == GZIP_MAGIC:
+            data = gzip.decompress(data)
+        return data
 
     async def discover(self, site_url: str) -> list[str]:
         """Найти sitemap сайта: строки Sitemap: в robots.txt, иначе /sitemap.xml. Возвращает адреса sitemap."""
-        # TODO 1. parts = urlsplit(site_url); root = f"{parts.scheme}://{parts.netloc}/"
-        # TODO 2. Скачать root + "robots.txt" (status 200 → text, иначе ""); ошибки сети — как пустой файл.
-        # TODO 3. found = sitemaps_from_robots(text, root); return found or [root + "sitemap.xml"]
-        raise NotImplementedError("TODO: SitemapParser.discover")
+        parts = urlsplit(site_url)
+        root = f"{parts.scheme}://{parts.netloc}/"
+        text = ""
+        try:
+            session = await self._get_session()
+            async with session.get(root + "robots.txt", timeout=self.timeout) as response:
+                if response.status == 200:
+                    text = await response.text(errors="replace")
+        except (aiohttp.ClientError, TimeoutError, OSError) as error:
+            logger.debug("robots.txt %s недоступен: %s", root, error)  # как будто файла нет
+        return sitemaps_from_robots(text, root) or [root + "sitemap.xml"]

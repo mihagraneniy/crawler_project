@@ -1,7 +1,5 @@
 """День 7: AdvancedCrawler — полный пример. Конфиг → обход с прогресс-баром → статистика → отчёты.
 
-КАРКАС: заработает, когда будут дописаны TODO в src/ (crawler.py, crawler_config.py, crawler_stats.py…).
-
 Берёт config.example.yaml из корня проекта, но сокращает обход (max_pages=30), чтобы демо шло быстро.
 Результаты: demo/output/day7_report.html, day7_stats.json, day7_crawler.db; лог — demo/output/day7.log.
 Запуск: python demo/demo_day7.py      (то же из командной строки:

@@ -1,8 +1,4 @@
-# ruff: noqa: F401
-# ↑ каркас: часть импортов нужна только в TODO — удалите эти две строки, когда допишете
 """Логирование в консоль и файл с ротацией (день 7).
-
-КАРКАС: всё, что помечено TODO, нужно дописать. Спецификация — tests/test_logging_setup.py.
 
 Идея: модули проекта пишут в свои логгеры (logging.getLogger(__name__)) и ничего не настраивают.
 Настройка — один раз в точке запуска (CLI, демо): setup_logging() вешает обработчики на корневой логгер.
@@ -14,7 +10,7 @@ import logging
 import sys
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import Optional, TextIO, Union
+from typing import TextIO
 
 LOG_FORMAT = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
 DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
@@ -23,31 +19,45 @@ DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
 # а чужие (например, pytest caplog) оставляют
 _MARK = "_crawler_handler"
 
+# библиотеки, которые на DEBUG пишут слишком много
+NOISY_LOGGERS = ("aiohttp", "aiosqlite", "asyncio")
 
-def _to_level(level: Union[str, int]) -> int:
+
+def _to_level(level: str | int) -> int:
     """'info' / 'INFO' / logging.INFO → 20; неизвестное имя — ValueError."""
-    # TODO: int — вернуть как есть; str — logging.getLevelNamesMapping().get(level.upper()) (Python 3.11+);
-    #       None (не нашли) → ValueError(f"Неизвестный уровень логирования: {level}")
-    raise NotImplementedError("TODO: _to_level")
+    if isinstance(level, int):
+        return level
+    value = logging.getLevelNamesMapping().get(str(level).upper())  # Python 3.11+
+    if value is None:
+        raise ValueError(f"Неизвестный уровень логирования: {level}")
+    return value
 
 
 def reset_logging() -> None:
     """Снять и закрыть обработчики, поставленные setup_logging (закрыть — иначе файл лога останется занят)."""
-    # TODO: root = logging.getLogger()
-    #       for handler in list(root.handlers):
-    #           if getattr(handler, _MARK, False): root.removeHandler(handler); handler.close()
-    raise NotImplementedError("TODO: reset_logging")
+    root = logging.getLogger()
+    for handler in list(root.handlers):
+        if getattr(handler, _MARK, False):
+            root.removeHandler(handler)
+            handler.close()
+
+
+def _add_handler(root: logging.Logger, handler: logging.Handler, level: int, formatter: logging.Formatter) -> None:
+    handler.setLevel(level)
+    handler.setFormatter(formatter)
+    setattr(handler, _MARK, True)
+    root.addHandler(handler)
 
 
 def setup_logging(
-    level: Union[str, int] = "INFO",
-    log_file: Union[str, Path, None] = None,
+    level: str | int = "INFO",
+    log_file: str | Path | None = None,
     *,
-    file_level: Union[str, int] = "DEBUG",
+    file_level: str | int = "DEBUG",
     max_bytes: int = 1_000_000,
     backup_count: int = 3,
     console: bool = True,
-    stream: Optional[TextIO] = None,
+    stream: TextIO | None = None,
 ) -> logging.Logger:
     """Настроить корневой логгер: консоль и/или файл с ротацией. Повторный вызов заменяет прошлую настройку.
 
@@ -60,18 +70,28 @@ def setup_logging(
     :param stream:       куда писать «консоль» (по умолчанию sys.stderr; тесты передают StringIO)
     :return: корневой логгер
     """
-    # TODO 1. console_level = _to_level(level); file_lvl = _to_level(file_level)
-    # TODO 2. reset_logging()   — без этого второй вызов удвоит каждую строку лога
-    # TODO 3. formatter = logging.Formatter(LOG_FORMAT, DATE_FORMAT)
-    # TODO 4. root = logging.getLogger()
-    #         Уровень корня — самый подробный из нужных: min(console_level, file_lvl если есть файл).
-    #         (Логгер отсекает записи ДО обработчиков: если корень на INFO, DEBUG не дойдёт и до файла.)
-    # TODO 5. Консоль: if console: handler = logging.StreamHandler(stream or sys.stderr);
-    #         setLevel(console_level); setFormatter(formatter); setattr(handler, _MARK, True); root.addHandler(handler)
-    # TODO 6. Файл: if log_file: Path(log_file).parent.mkdir(parents=True, exist_ok=True)
-    #         handler = RotatingFileHandler(log_file, maxBytes=max_bytes, backupCount=backup_count, encoding="utf-8")
-    #         setLevel(file_lvl); formatter; метка; addHandler.
-    #         encoding="utf-8" обязательно: иначе на Windows кириллица в логе превратится в «????».
-    # TODO 7. Шумные библиотеки приглушить: logging.getLogger("aiohttp").setLevel(logging.WARNING)
-    # TODO 8. return root
-    raise NotImplementedError("TODO: setup_logging")
+    console_level = _to_level(level)
+    file_lvl = _to_level(file_level)
+
+    reset_logging()  # без этого второй вызов удвоит каждую строку лога
+    formatter = logging.Formatter(LOG_FORMAT, DATE_FORMAT)
+    root = logging.getLogger()
+
+    # логгер отсекает записи ДО обработчиков: если корень на INFO, DEBUG не дойдёт и до файла,
+    # поэтому корню — самый подробный из нужных уровней
+    levels = [console_level] if console else []
+    if log_file:
+        levels.append(file_lvl)
+    root.setLevel(min(levels) if levels else console_level)
+
+    if console:
+        _add_handler(root, logging.StreamHandler(stream or sys.stderr), console_level, formatter)
+    if log_file:
+        Path(log_file).parent.mkdir(parents=True, exist_ok=True)
+        # encoding="utf-8" обязательно: иначе на Windows кириллица в логе превратится в «????»
+        file_handler = RotatingFileHandler(log_file, maxBytes=max_bytes, backupCount=backup_count, encoding="utf-8")
+        _add_handler(root, file_handler, file_lvl, formatter)
+
+    for name in NOISY_LOGGERS:
+        logging.getLogger(name).setLevel(logging.WARNING)
+    return root

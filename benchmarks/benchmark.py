@@ -1,28 +1,31 @@
-# ruff: noqa: F401
-# ↑ каркас: часть импортов нужна только в TODO — удалите эти две строки, когда допишете
 """Тесты производительности (день 7): асинхронный краулер против синхронного, память, масштабируемость.
-
-КАРКАС: функции с TODO нужно дописать.
 
 Чтобы замеры не зависели от интернета и не нагружали чужие сайты, бенчмарк поднимает локальный сайт:
 страница /page/N ссылается на следующие LINKS_PER_PAGE страниц и отвечает с задержкой LATENCY
 (имитация сети — без неё async не даст выигрыша: локальный сервер отвечает мгновенно).
 
 Запуск:
-    python benchmarks/benchmark.py                 — 100, 500, 1000 страниц
-    python benchmarks/benchmark.py --sizes 100     — быстро
+    python benchmarks/benchmark.py                       — 100, 500, 1000 страниц
+    python benchmarks/benchmark.py --sizes 100           — быстро
+    python benchmarks/benchmark.py --sync-max 0          — без синхронного варианта
 Результат — таблица в консоли и benchmarks/output/results.json (папка output/ в .gitignore).
+
+Синхронный вариант сознательно простой: urllib + регулярное выражение для ссылок, без BeautifulSoup.
+Меряем загрузку, а не разбор; async-вариант при этом ещё и парсит HTML — то есть сравнение в пользу sync.
 """
 
 import argparse
 import asyncio
 import json
+import re
 import time
 import tracemalloc
 import urllib.request
 from collections import deque
+from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from urllib.parse import urljoin
 
 from aiohttp import web
 
@@ -30,7 +33,9 @@ from async_crawler import AsyncCrawler
 
 LATENCY = 0.02  # задержка ответа сервера, с
 LINKS_PER_PAGE = 5
+CONCURRENCY = (1, 10, 50)
 OUTPUT = Path(__file__).parent / "output" / "results.json"
+HREF = re.compile(r'href="([^"]+)"')
 
 
 @dataclass
@@ -69,47 +74,62 @@ def sync_crawl(start_url: str, max_pages: int) -> int:
     Вызывать из отдельного потока (asyncio.to_thread): сервер работает в event loop главного потока,
     и блокирующий urllib в том же потоке его бы «заморозил» — получилась бы взаимная блокировка.
     """
-    # TODO 1. queue = deque([start_url]); seen = {start_url}; done = 0
-    # TODO 2. while queue and done < max_pages:
-    #             url = queue.popleft()
-    #             with urllib.request.urlopen(url, timeout=10) as response: html = response.read().decode()
-    #             done += 1
-    #             ссылки: простое регулярное выражение r'href="([^"]+)"' + urljoin(url, href);
-    #             новые (не в seen) — в seen и в queue
-    #         (Парсер BeautifulSoup тут не нужен: меряем загрузку, а не разбор; но для честного сравнения
-    #          можно взять тот же HTMLParser, что и в async — решите сами и отметьте в README.)
-    # TODO 3. return done
-    raise NotImplementedError("TODO: sync_crawl")
+    queue = deque([start_url])
+    seen = {start_url}
+    done = 0
+    while queue and done < max_pages:
+        url = queue.popleft()
+        with urllib.request.urlopen(url, timeout=10) as response:  # noqa: S310 — только локальный сайт
+            html = response.read().decode("utf-8")
+        done += 1
+        for href in HREF.findall(html):
+            link = urljoin(url, href)
+            if link not in seen:
+                seen.add(link)
+                queue.append(link)
+    return done
 
 
-async def measure(name: str, pages: int, coro_factory) -> Result:
-    """Замерить время и пик памяти одного прогона. coro_factory() → корутина, возвращающая число страниц."""
-    # TODO 1. tracemalloc.start(); started = time.perf_counter()
-    # TODO 2. done = await coro_factory()
-    # TODO 3. seconds = time.perf_counter() - started; _, peak = tracemalloc.get_traced_memory(); tracemalloc.stop()
-    #         tracemalloc видит только память Python-объектов (не всего процесса) — для сравнения
-    #         вариантов этого достаточно. Для памяти процесса: psutil.Process().memory_info().rss.
-    # TODO 4. return Result(name, done, round(seconds, 3), round(done / seconds, 1), round(peak / 2**20, 2))
-    raise NotImplementedError("TODO: measure")
+async def measure(name: str, coro_factory: Callable[[], Awaitable[int]]) -> Result:
+    """Замерить время и пик памяти одного прогона. coro_factory() → корутина, возвращающая число страниц.
+
+    tracemalloc видит только память Python-объектов (не всего процесса) и сам замедляет программу —
+    для сравнения вариантов между собой этого достаточно. Память процесса: psutil.Process().memory_info().rss.
+    """
+    tracemalloc.start()
+    started = time.perf_counter()
+    try:
+        done = await coro_factory()
+        seconds = time.perf_counter() - started
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    return Result(name, done, round(seconds, 3), round(done / seconds, 1), round(peak / 2**20, 2))
 
 
-async def run_size(total: int) -> list[Result]:
+async def crawl_async(start: str, total: int, concurrency: int) -> int:
+    crawler = AsyncCrawler(max_concurrent=concurrency, max_depth=total)  # глубина «без ограничения»
+    try:
+        pages = await crawler.crawl([start], max_pages=total, progress_every=10**9)
+        return len(pages)
+    finally:
+        await crawler.close()
+
+
+async def run_size(total: int, sync_max: int) -> list[Result]:
     """Все варианты для одного размера сайта."""
     runner, base = await start_site(total)
     start = base + "/page/0"
     results: list[Result] = []
     try:
-        # TODO 1. Синхронный: results.append(await measure("sync", total,
-        #             lambda: asyncio.to_thread(sync_crawl, start, total)))
-        #         На 1000 страниц с LATENCY=0.02 это ≥ 20 с — для больших размеров можно пропускать (флаг).
-        # TODO 2. Асинхронный с разной параллельностью: for concurrency in (1, 10, 50):
-        #             async def run_async(c=concurrency) -> int:
-        #                 crawler = AsyncCrawler(max_concurrent=c, max_depth=total)   — глубина «без ограничения»
-        #                 try: return len(await crawler.crawl([start], max_pages=total, progress_every=10**9))
-        #                 finally: await crawler.close()
-        #             results.append(await measure(f"async c={concurrency}", total, run_async))
-        #         c=1 — тот же последовательный обход, но на asyncio: показывает накладные расходы.
-        raise NotImplementedError("TODO: run_size")
+        # на 1000 страниц с LATENCY=0.02 синхронный обход идёт ≥ 20 с — для больших размеров его можно пропустить
+        if total <= sync_max:
+            results.append(await measure("sync", lambda: asyncio.to_thread(sync_crawl, start, total)))
+        # c=1 — тот же последовательный обход, но на asyncio: показывает накладные расходы
+        for concurrency in CONCURRENCY:
+            results.append(
+                await measure(f"async c={concurrency}", lambda c=concurrency: crawl_async(start, total, c))
+            )
     finally:
         await runner.cleanup()
     return results
@@ -121,22 +141,53 @@ def print_table(results: list[Result]) -> None:
         print(f"{r.name:<14} {r.pages:>8} {r.seconds:>9.2f} {r.pages_per_second:>8.1f} {r.peak_memory_mb:>15.2f}")
 
 
-async def main(sizes: list[int]) -> None:
-    all_results: dict[int, list[dict]] = {}
+def print_conclusions(all_results: dict[int, list[Result]]) -> None:
+    """Выводы: ускорение async относительно sync и рост памяти с числом страниц."""
+    print("\n=== Выводы ===")
+    for total, results in all_results.items():
+        by_name = {r.name: r for r in results}
+        best = max(results, key=lambda r: r.pages_per_second)
+        line = f"{total} страниц: быстрее всех {best.name} ({best.pages_per_second:.0f} стр/с)"
+        if "sync" in by_name and by_name["sync"].seconds > 0:
+            line += f", в {by_name['sync'].seconds / best.seconds:.1f} раза быстрее sync"
+        print(line)
+
+    name = f"async c={CONCURRENCY[-1]}"
+    memory = [(total, r.peak_memory_mb) for total, rs in all_results.items() for r in rs if r.name == name]
+    if len(memory) >= 2:
+        (small_n, small_mb), (big_n, big_mb) = memory[0], memory[-1]
+        print(
+            f"Память ({name}): {small_mb:.1f} МБ на {small_n} стр. → {big_mb:.1f} МБ на {big_n} стр. "
+            f"(страниц ×{big_n / small_n:.1f}, памяти ×{big_mb / small_mb if small_mb else 0:.1f})"
+        )
+    print(
+        "Узкие места: время — задержка сети (LATENCY), её прячет только параллельность; память растёт\n"
+        "линейно, потому что visited_urls, processed_urls (с текстом страниц) и очередь хранятся целиком.\n"
+        "Что оптимизировать: при включённом storage не держать text в processed_urls, хранить в visited\n"
+        "хэши вместо URL, ограничить размер очереди; при c > ~50 упираемся уже в сервер и парсинг HTML."
+    )
+
+
+async def main(sizes: list[int], sync_max: int) -> None:
+    all_results: dict[int, list[Result]] = {}
     for total in sizes:
         print(f"\n=== {total} страниц ===")
-        results = await run_size(total)
-        print_table(results)
-        all_results[total] = [asdict(r) for r in results]
-    # TODO: после замеров — вывод «узкие места»: во сколько раз async быстрее sync, растёт ли память
-    #       линейно с числом страниц (visited_urls, processed_urls, очередь — всё в памяти). Что можно
-    #       оптимизировать: не хранить text страниц в processed_urls при включённом storage, и т. п.
+        all_results[total] = await run_size(total, sync_max)
+        print_table(all_results[total])
+    print_conclusions(all_results)
+
     OUTPUT.parent.mkdir(parents=True, exist_ok=True)
-    OUTPUT.write_text(json.dumps(all_results, ensure_ascii=False, indent=2), encoding="utf-8")
+    data = {total: [asdict(r) for r in results] for total, results in all_results.items()}
+    OUTPUT.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"\nРезультаты: {OUTPUT}")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Бенчмарк краулера на локальном сайте")
     parser.add_argument("--sizes", type=int, nargs="+", default=[100, 500, 1000], help="размеры сайта, страниц")
-    asyncio.run(main(parser.parse_args().sizes))
+    parser.add_argument(
+        "--sync-max", type=int, default=1000, metavar="N",
+        help="синхронный вариант — только для сайтов не больше N страниц (0 — не запускать)",
+    )
+    cli = parser.parse_args()
+    asyncio.run(main(cli.sizes, cli.sync_max))

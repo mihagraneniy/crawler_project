@@ -242,7 +242,7 @@ class AsyncCrawler:
 
         # день 7: наблюдение за обходом
         self.on_result = on_result
-        self.active_tasks = 0  # TODO (день 7): поддерживать в worker() — см. TODO там
+        self.active_tasks = 0  # страниц в обработке прямо сейчас (меняет worker() в crawl)
 
         # результаты последнего crawl()
         self.visited_urls: set[str] = set()
@@ -404,14 +404,16 @@ class AsyncCrawler:
                 self.visited_urls.add(url)
                 if len(self.visited_urls) >= max_pages:
                     queue.stop()  # ждущие воркеры получат None, новых URL никто не возьмёт
-                # TODO (день 7): считать активные задачи для прогресс-бара:
-                #     self.active_tasks += 1  перед try, а  self.active_tasks -= 1  в finally
-                #     (finally — чтобы счётчик не «утёк» при ошибке или отмене).
+                # активные задачи — для прогресс-бара; уменьшаем в finally, чтобы счётчик
+                # не «утёк» при ошибке или отмене
+                self.active_tasks += 1
                 try:
                     await handle(url)
                 except Exception as error:  # ошибка парсинга не должна останавливать воркер
                     logger.exception("Ошибка обработки %s", url)
                     finish(url, error=f"{type(error).__name__}: {error}")
+                finally:
+                    self.active_tasks -= 1
 
         workers = [asyncio.create_task(worker()) for _ in range(min(self.max_concurrent, max_pages))]
         try:
@@ -548,20 +550,25 @@ class AsyncCrawler:
     # Загрузка
     # ------------------------------------------------------------------ #
 
-    # TODO (день 7): вызывать self.on_result(result) для КАЖДОГО результата fetch().
-    #     У fetch три выхода (robots.txt, circuit breaker, обычный), поэтому проще всего так:
-    #     переименовать текущий fetch в _fetch_impl и добавить
-    #         async def fetch(self, url: str) -> FetchResult:
-    #             result = await self._fetch_impl(url)
-    #             if self.on_result is not None:
-    #                 try:
-    #                     self.on_result(result)
-    #                 except Exception:                       — сбой статистики не должен ломать загрузку
-    #                     logger.exception("Ошибка в on_result для %s", url)
-    #             return result
     async def fetch(self, url: str) -> FetchResult:
         """
         Загружает страницу и возвращает подробный результат. Исключения наружу не выбрасывает.
+
+        Каждый результат (успех, ошибка, запрет robots.txt) передаётся в on_result, если он задан.
+        У загрузки три выхода (robots.txt, circuit breaker, обычный), поэтому сама загрузка — в
+        _fetch_impl, а здесь — одна точка, через которую проходят все результаты.
+        """
+        result = await self._fetch_impl(url)
+        if self.on_result is not None:
+            try:
+                self.on_result(result)
+            except Exception:  # сбой статистики не должен ломать загрузку
+                logger.exception("Ошибка в on_result для %s", url)
+        return result
+
+    async def _fetch_impl(self, url: str) -> FetchResult:
+        """
+        Загрузка страницы без on_result (см. fetch).
 
         Порядок: robots.txt (если respect_robots) → circuit breaker (если задан) →
         retry_strategy.execute_with_retry(одна попытка). Попытка бросает классифицированную ошибку
