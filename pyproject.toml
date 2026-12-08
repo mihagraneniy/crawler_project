@@ -11,6 +11,7 @@ requires-python = ">=3.11"
 dependencies = [
     "aiohttp>=3.9",
     "aiofiles>=23.0",
+    "aiosqlite>=0.19",
     "beautifulsoup4>=4.12",
     "lxml>=5.0",
 ]
@@ -27,7 +28,7 @@ dev = [
 # Код лежит в src/: модули краулера и пакет mosgorsud
 [tool.setuptools]
 package-dir = { "" = "src" }
-py-modules = ["async_crawler", "html_parser", "crawler_queue", "url_filter", "semaphore_manager", "rate_limiter", "robots_parser", "errors", "retry_strategy", "circuit_breaker"]
+py-modules = ["async_crawler", "html_parser", "crawler_queue", "url_filter", "semaphore_manager", "rate_limiter", "robots_parser", "errors", "retry_strategy", "circuit_breaker", "storage"]
 packages = ["mosgorsud"]
 
 # ---------------------------------------------------------------- pytest
