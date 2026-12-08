@@ -14,7 +14,12 @@ dependencies = [
     "aiosqlite>=0.19",
     "beautifulsoup4>=4.12",
     "lxml>=5.0",
+    "pyyaml>=6.0",
 ]
+
+# команда `crawler` после pip install -e . (то же, что python src/crawler.py)
+[project.scripts]
+crawler = "crawler:main"
 
 [project.optional-dependencies]
 dev = [
@@ -23,12 +28,17 @@ dev = [
     "pytest-cov>=5.0",
     "ruff>=0.6",
     "mypy>=1.10",
+    "types-PyYAML",
 ]
 
 # Код лежит в src/: модули краулера и пакет mosgorsud
 [tool.setuptools]
 package-dir = { "" = "src" }
-py-modules = ["async_crawler", "html_parser", "crawler_queue", "url_filter", "semaphore_manager", "rate_limiter", "robots_parser", "errors", "retry_strategy", "circuit_breaker", "storage"]
+py-modules = [
+    "async_crawler", "html_parser", "crawler_queue", "url_filter", "semaphore_manager", "rate_limiter",
+    "robots_parser", "errors", "retry_strategy", "circuit_breaker", "storage",
+    "sitemap_parser", "crawler_stats", "crawler_config", "logging_setup", "progress_monitor", "crawler",
+]
 packages = ["mosgorsud"]
 
 # ---------------------------------------------------------------- pytest

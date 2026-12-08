@@ -1,7 +1,7 @@
 import asyncio
 import logging
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Optional
 
@@ -108,6 +108,11 @@ class AsyncCrawler:
             и считаются, но обход не останавливают. crawl() в конце вызывает storage.flush(),
             close() закрывает хранилище.
 
+    Наблюдение (день 7, именованный):
+        on_result: функция, которую fetch() вызывает с каждым FetchResult (успех, ошибка, robots.txt) —
+            так CrawlerStats собирает статистику, не залезая внутрь краулера;
+        active_tasks: сколько страниц обрабатывается прямо сейчас (для прогресс-бара).
+
     После crawl() результаты последнего обхода лежат в атрибутах:
         visited_urls:   все URL, взятые в работу;
         processed_urls: {url: результат HTMLParser.parse_html} для успешно загруженных и распарсенных;
@@ -148,6 +153,7 @@ class AsyncCrawler:
         total_timeout: Optional[float] = None,
         timeout_factor: float = 1.5,
         storage: Optional[DataStorage] = None,
+        on_result: Optional[Callable[[FetchResult], None]] = None,
     ):
         """
         :param max_concurrent:      сколько запросов всего выполняется одновременно
@@ -171,6 +177,7 @@ class AsyncCrawler:
         :param total_timeout:       общий таймаут запроса, с (по умолчанию TIMEOUTS["total"])
         :param timeout_factor:      множитель таймаутов на каждый повтор (>= 1): 1.5 → ×1, ×1.5, ×2.25…
         :param storage:             куда сохранять страницы в crawl(); None — только в processed_urls
+        :param on_result:           вызывается с каждым FetchResult из fetch() (статистика, день 7)
         """
         if max_concurrent < 1:
             raise ValueError("max_concurrent должен быть больше 0")
@@ -233,6 +240,10 @@ class AsyncCrawler:
         self.storage = storage
         self.storage_saved = 0  # успешных storage.save() за последний crawl()
         self.storage_errors = 0  # неудачных сохранений (после всех повторов хранилища)
+
+        # день 7: наблюдение за обходом
+        self.on_result = on_result
+        self.active_tasks = 0  # TODO (день 7): поддерживать в worker() — см. TODO там
 
         # результаты последнего crawl()
         self.visited_urls: set[str] = set()
@@ -394,6 +405,9 @@ class AsyncCrawler:
                 self.visited_urls.add(url)
                 if len(self.visited_urls) >= max_pages:
                     queue.stop()  # ждущие воркеры получат None, новых URL никто не возьмёт
+                # TODO (день 7): считать активные задачи для прогресс-бара:
+                #     self.active_tasks += 1  перед try, а  self.active_tasks -= 1  в finally
+                #     (finally — чтобы счётчик не «утёк» при ошибке или отмене).
                 try:
                     await handle(url)
                 except Exception as error:  # ошибка парсинга не должна останавливать воркер
@@ -535,6 +549,17 @@ class AsyncCrawler:
     # Загрузка
     # ------------------------------------------------------------------ #
 
+    # TODO (день 7): вызывать self.on_result(result) для КАЖДОГО результата fetch().
+    #     У fetch три выхода (robots.txt, circuit breaker, обычный), поэтому проще всего так:
+    #     переименовать текущий fetch в _fetch_impl и добавить
+    #         async def fetch(self, url: str) -> FetchResult:
+    #             result = await self._fetch_impl(url)
+    #             if self.on_result is not None:
+    #                 try:
+    #                     self.on_result(result)
+    #                 except Exception:                       — сбой статистики не должен ломать загрузку
+    #                     logger.exception("Ошибка в on_result для %s", url)
+    #             return result
     async def fetch(self, url: str) -> FetchResult:
         """
         Загружает страницу и возвращает подробный результат. Исключения наружу не выбрасывает.

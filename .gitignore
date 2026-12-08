@@ -40,3 +40,7 @@ output/
 reports/
 coverage.xml
 *.egg-info/
+
+# Логи
+logs/
+*.log
