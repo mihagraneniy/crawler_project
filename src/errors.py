@@ -5,7 +5,8 @@
     ├── TransientError      временные: таймауты, 429, 503, 500… — имеет смысл повторить
     ├── NetworkError        сеть: отказ в соединении, DNS, обрыв — имеет смысл повторить
     ├── PermanentError      постоянные: 404, 403, 401… — повторять бесполезно
-    └── ParseError          страница загрузилась, но не разобралась
+    ├── ParseError          страница загрузилась, но не разобралась
+    └── CircuitOpenError    домен временно заблокирован circuit breaker'ом
 
 classify_status / classify_exception не бросают, а возвращают ошибку нашего типа:
 бросает вызывающий код — `raise classify_exception(error, url) from error`.
@@ -17,12 +18,22 @@ import aiohttp
 
 
 class CrawlerError(Exception):
-    """Базовый класс всех ошибок краулера."""
+    """Базовый класс всех ошибок краулера.
 
-    def __init__(self, message: str, url: str | None = None, status: int | None = None) -> None:
+    retry_after — сколько секунд сервер попросил подождать (заголовок Retry-After у 429/503), иначе None.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        url: str | None = None,
+        status: int | None = None,
+        retry_after: float | None = None,
+    ) -> None:
         super().__init__(message)
         self.url = url
         self.status = status
+        self.retry_after = retry_after
 
 
 class TransientError(CrawlerError):
@@ -39,6 +50,10 @@ class NetworkError(CrawlerError):
 
 class ParseError(CrawlerError):
     """Ошибки парсинга."""
+
+
+class CircuitOpenError(CrawlerError):
+    """Домен временно заблокирован circuit breaker'ом: запрос не отправлялся."""
 
 
 # HTTP-статусы, при которых имеет смысл повторить запрос

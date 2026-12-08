@@ -7,9 +7,19 @@ from typing import Optional
 
 import aiohttp
 
+from circuit_breaker import CircuitBreaker
 from crawler_queue import CrawlerQueue
+from errors import (
+    CircuitOpenError,
+    CrawlerError,
+    NetworkError,
+    ParseError,
+    TransientError,
+    classify_exception,
+)
 from html_parser import HTMLParser
-from rate_limiter import RateLimiter, backoff_delay
+from rate_limiter import RateLimiter
+from retry_strategy import RetryPolicy, RetryStrategy
 from robots_parser import RobotsParser
 from semaphore_manager import SemaphoreManager
 from url_filter import UrlFilter, get_domain
@@ -19,8 +29,9 @@ logger = logging.getLogger(__name__)
 
 ROBOTS_BLOCKED = "Blocked by robots.txt"
 
-# HTTP-статусы, при которых имеет смысл повторить запрос: перегрузка и временные ошибки сервера
-RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
+# Стратегия по умолчанию (если retry_strategy не передан): 429 ждёт дольше, 500 повторяется не больше 2 раз
+RATE_LIMIT_DELAY_FACTOR = 3.0
+SERVER_ERROR_MAX_RETRIES = 2
 
 
 @dataclass
@@ -31,11 +42,12 @@ class FetchResult:
     content: str = ""
     status: Optional[int] = None  # HTTP-статус; None, если ответа не было (таймаут, сеть, robots.txt)
     error: Optional[str] = None  # тип и текст ошибки; None при успехе
-    elapsed: float = 0.0  # секунды (последней попытки)
+    elapsed: float = 0.0  # секунды на все попытки вместе с паузами между ними
     attempts: int = 0  # сколько HTTP-запросов сделано (с повторами); 0 — запрос не отправлялся
     blocked: bool = False  # запрещено robots.txt
-    retryable: bool = False  # ошибка временная: 429, 5xx, таймаут, обрыв соединения
+    retryable: bool = False  # ошибка временная (тип из retry_on стратегии): 429, 5xx, таймаут, сеть
     retry_after: Optional[float] = None  # заголовок Retry-After (секунды), если сервер его прислал
+    error_type: Optional[str] = None  # класс ошибки: TransientError, PermanentError, NetworkError…
 
     @property
     def ok(self) -> bool:
@@ -80,12 +92,21 @@ class AsyncCrawler:
         max_retries, retry_base_delay, retry_max_delay: повторы при 429, 5xx, таймауте и обрыве
             соединения с экспоненциальной задержкой (404, 403 и прочие 4xx не повторяются).
 
+    Ошибки и повторы (день 5, именованные):
+        retry_strategy: своя RetryStrategy; если не передана, собирается из max_retries,
+            retry_base_delay, retry_max_delay (429 — пауза ×3, 500 — не больше 2 повторов);
+        circuit_breaker: CircuitBreaker — блокировать домен, который подряд отвечает ошибками;
+        connect_timeout, read_timeout, total_timeout: таймауты запроса, с;
+        timeout_factor: во сколько раз растут таймауты с каждым повтором (1 — не растут).
+
     После crawl() результаты последнего обхода лежат в атрибутах:
         visited_urls:   все URL, взятые в работу;
         processed_urls: {url: результат HTMLParser.parse_html} для успешно загруженных и распарсенных;
         failed_urls:    {url: текст ошибки} для неудачных;
         blocked_urls:   URL, запрещённые robots.txt (в failed_urls не попадают);
-        crawl_stats:    сводка (страницы, ошибки, время, скорость, запросы, повторы, паузы).
+        error_details:  {url: {"type", "error", "status", "attempts", "elapsed"}} — подробности ошибок;
+        crawl_stats:    сводка (страницы, ошибки, время, скорость, запросы, повторы, паузы,
+                        статистика ошибок в crawl_stats["errors"]).
     """
 
     DEFAULT_MAX_DEPTH = 2
@@ -111,6 +132,12 @@ class AsyncCrawler:
         max_retries: int = 0,
         retry_base_delay: float = 1.0,
         retry_max_delay: float = 30.0,
+        retry_strategy: Optional[RetryStrategy] = None,
+        circuit_breaker: Optional[CircuitBreaker] = None,
+        connect_timeout: Optional[float] = None,
+        read_timeout: Optional[float] = None,
+        total_timeout: Optional[float] = None,
+        timeout_factor: float = 1.5,
     ):
         """
         :param max_concurrent:      сколько запросов всего выполняется одновременно
@@ -127,6 +154,12 @@ class AsyncCrawler:
         :param max_retries:         сколько раз повторять временно неудачный запрос (0 — не повторять)
         :param retry_base_delay:    задержка перед первым повтором, с; дальше удваивается
         :param retry_max_delay:     верхняя граница задержки перед повтором, с
+        :param retry_strategy:      своя стратегия повторов (тогда max_retries и retry_* не используются)
+        :param circuit_breaker:     блокировка доменов с ошибками подряд; None — выключено
+        :param connect_timeout:     таймаут установки соединения, с (по умолчанию TIMEOUTS["connect"])
+        :param read_timeout:        таймаут чтения ответа, с (по умолчанию TIMEOUTS["sock_read"])
+        :param total_timeout:       общий таймаут запроса, с (по умолчанию TIMEOUTS["total"])
+        :param timeout_factor:      множитель таймаутов на каждый повтор (>= 1): 1.5 → ×1, ×1.5, ×2.25…
         """
         if max_concurrent < 1:
             raise ValueError("max_concurrent должен быть больше 0")
@@ -142,6 +175,12 @@ class AsyncCrawler:
             raise ValueError("max_retries не может быть отрицательным")
         if retry_base_delay < 0 or retry_max_delay < 0:
             raise ValueError("retry_base_delay и retry_max_delay не могут быть отрицательными")
+        if timeout_factor < 1:
+            raise ValueError("timeout_factor должен быть не меньше 1")
+        for name, value in (("connect_timeout", connect_timeout), ("read_timeout", read_timeout),
+                            ("total_timeout", total_timeout)):
+            if value is not None and value <= 0:
+                raise ValueError(f"{name} должен быть больше 0")
 
         self.max_concurrent = max_concurrent
         self.per_domain = per_domain
@@ -152,7 +191,12 @@ class AsyncCrawler:
         self.user_agent: str = self.headers.get("User-Agent", "*")
         self.semaphore_manager = SemaphoreManager(max_concurrent=max_concurrent, per_domain=per_domain)
         self.session: Optional[aiohttp.ClientSession] = None
-        self.timeout = aiohttp.ClientTimeout(**self.TIMEOUTS)
+        self.timeout = aiohttp.ClientTimeout(
+            total=self.TIMEOUTS["total"] if total_timeout is None else total_timeout,
+            connect=self.TIMEOUTS["connect"] if connect_timeout is None else connect_timeout,
+            sock_read=self.TIMEOUTS["sock_read"] if read_timeout is None else read_timeout,
+        )
+        self.timeout_factor = timeout_factor
         self.parser = HTMLParser()
 
         # вежливость: без requests_per_second лимитер с бесконечной частотой (интервал 0) не мешает,
@@ -165,9 +209,13 @@ class AsyncCrawler:
         )
         self.respect_robots = respect_robots
         self.robots = RobotsParser()
-        self.max_retries = max_retries
+        self.retry_strategy = retry_strategy or self._default_retry_strategy(
+            max_retries, retry_base_delay, retry_max_delay
+        )
+        self.max_retries = self.retry_strategy.max_retries
         self.retry_base_delay = retry_base_delay
         self.retry_max_delay = retry_max_delay
+        self.circuit_breaker = circuit_breaker
         self.metrics = FetchMetrics()
 
         # результаты последнего crawl()
@@ -175,7 +223,42 @@ class AsyncCrawler:
         self.processed_urls: dict[str, dict] = {}
         self.failed_urls: dict[str, str] = {}
         self.blocked_urls: set[str] = set()
+        self.error_details: dict[str, dict] = {}
         self.crawl_stats: dict = {}
+
+    @staticmethod
+    def _default_retry_strategy(max_retries: int, base_delay: float, max_delay: float) -> RetryStrategy:
+        """Повторы TransientError и NetworkError; 429 — с увеличенной паузой, 500 — ограниченно."""
+        return RetryStrategy(
+            max_retries=max_retries,
+            backoff_factor=2.0,
+            base_delay=base_delay,
+            max_delay=max_delay,
+            status_policies={
+                429: RetryPolicy(
+                    max_retries=max_retries, base_delay=base_delay * RATE_LIMIT_DELAY_FACTOR, max_delay=max_delay
+                ),
+                500: RetryPolicy(
+                    max_retries=min(max_retries, SERVER_ERROR_MAX_RETRIES), base_delay=base_delay, max_delay=max_delay
+                ),
+            },
+        )
+
+    def _timeout_for(self, attempt: int) -> aiohttp.ClientTimeout:
+        """Таймаут для попытки номер attempt (0 — первая): каждый повтор получает в timeout_factor раз больше."""
+        if attempt == 0 or self.timeout_factor == 1:
+            return self.timeout
+        factor = self.timeout_factor**attempt
+
+        def scale(value: Optional[float]) -> Optional[float]:
+            return None if value is None else value * factor
+
+        return aiohttp.ClientTimeout(
+            total=scale(self.timeout.total),
+            connect=scale(self.timeout.connect),
+            sock_read=scale(self.timeout.sock_read),
+            sock_connect=scale(self.timeout.sock_connect),
+        )
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self.session is None or self.session.closed:
@@ -237,7 +320,9 @@ class AsyncCrawler:
         self.processed_urls = {}
         self.failed_urls = {}
         self.blocked_urls = set()
+        self.error_details = {}
         self.metrics = FetchMetrics()
+        self.retry_strategy.stats.reset()
         started = time.perf_counter()
         logger.info(
             "Старт обхода: %s стартовых URL, max_pages=%s, max_depth=%s", len(start_urls), max_pages, self.max_depth
@@ -264,7 +349,16 @@ class AsyncCrawler:
                 finish(url, error=result.error or "unknown error")
                 return
 
-            page = await self.parser.parse_html(result.content, url)
+            try:
+                page = await self.parser.parse_html(result.content, url)
+            except Exception as error:  # страница загрузилась, но не разобралась — ParseError, без повторов
+                parse_error = ParseError(f"{type(error).__name__}: {error}", url=url, status=result.status)
+                self.retry_strategy.stats.record_error(parse_error)
+                self._save_error(url, parse_error, attempts=result.attempts, elapsed=result.elapsed)
+                logger.error("Ошибка парсинга %s: %s", url, parse_error)
+                finish(url, error=str(parse_error))
+                return
+
             depth = queue.get_depth(url)
             if depth < self.max_depth:
                 for link in page.get("links", []):
@@ -305,6 +399,7 @@ class AsyncCrawler:
             "requests_per_second": self.metrics.requests / elapsed if elapsed > 0 else 0.0,
             "avg_wait": self.metrics.avg_wait,
             "avg_response_time": self.metrics.avg_response_time,
+            "errors": self.error_stats,
         }
         logger.info(
             "Обход завершён: обработано %s, ошибок %s, запрещено robots.txt %s, осталось в очереди %s, "
@@ -324,7 +419,36 @@ class AsyncCrawler:
             self.crawl_stats["avg_wait"],
             self.crawl_stats["avg_response_time"],
         )
+        errors = self.crawl_stats["errors"]
+        if errors["errors_by_type"]:
+            logger.info(
+                "Ошибки по типам: %s; успешных повторов %s, среднее время на повтор %.2f с, постоянных ошибок %s",
+                errors["errors_by_type"],
+                errors["successful_retries"],
+                errors["avg_retry_time"],
+                len(errors["permanent_errors"]),
+            )
         return dict(self.processed_urls)
+
+    @property
+    def error_stats(self) -> dict:
+        """Статистика ошибок: по типам, повторы, среднее время на повтор, URL с постоянными ошибками."""
+        stats = self.retry_strategy.stats.to_dict()
+        stats["circuit_breaker_trips"] = self.circuit_breaker.trips if self.circuit_breaker else 0
+        stats["open_domains"] = self.circuit_breaker.open_domains if self.circuit_breaker else []
+        return stats
+
+    def _save_error(
+        self, url: str, error: CrawlerError, attempts: int, elapsed: float, message: Optional[str] = None
+    ) -> None:
+        """Сохранить подробности ошибки в self.error_details (для отчёта)."""
+        self.error_details[url] = {
+            "type": type(error).__name__,
+            "error": message or str(error),
+            "status": error.status,
+            "attempts": attempts,
+            "elapsed": elapsed,
+        }
 
     def _log_progress(self, queue: CrawlerQueue, started: float, max_pages: int) -> None:
         stats = queue.get_stats()
@@ -366,32 +490,76 @@ class AsyncCrawler:
         """
         Загружает страницу и возвращает подробный результат. Исключения наружу не выбрасывает.
 
-        Порядок: robots.txt (если respect_robots) → попытка загрузки → при временной ошибке пауза
-        backoff_delay (или Retry-After от сервера) и новая попытка, всего до 1 + max_retries попыток.
-        Пауза перед повтором — вне семафоров: ожидающий запрос не занимает слот.
+        Порядок: robots.txt (если respect_robots) → circuit breaker (если задан) →
+        retry_strategy.execute_with_retry(одна попытка). Попытка бросает классифицированную ошибку
+        (TransientError, NetworkError, PermanentError), стратегия решает, повторять ли, и ждёт паузу.
+        Каждый повтор получает таймауты в timeout_factor раз больше. Пауза перед повтором — вне
+        семафоров: ожидающий запрос не занимает слот. Итоговая ошибка сохраняется в error_details.
         """
         if self.respect_robots and not await self._allowed_by_robots(url):
             self.metrics.blocked_by_robots += 1
             logger.info("Запрещено robots.txt: %s", url)
             return FetchResult(url=url, error=ROBOTS_BLOCKED, blocked=True)
 
-        attempt = 0
-        while True:
-            result = await self._fetch_once(url)
-            result.attempts = attempt + 1
-            if result.ok or not result.retryable or attempt >= self.max_retries:
-                return result
+        domain = get_domain(url)
+        if self.circuit_breaker is not None and not self.circuit_breaker.allow(domain):
+            circuit_error = CircuitOpenError(
+                f"Circuit open: {domain} (повтор через {self.circuit_breaker.retry_in(domain):.0f} с)", url=url
+            )
+            self.retry_strategy.stats.record_error(circuit_error)
+            self._save_error(url, circuit_error, attempts=0, elapsed=0.0)
+            logger.warning("Пропуск %s: %s", url, circuit_error)
+            return FetchResult(url=url, error=str(circuit_error), error_type="CircuitOpenError")
 
-            delay = backoff_delay(attempt, base=self.retry_base_delay, max_delay=self.retry_max_delay)
-            if result.retry_after is not None:
-                delay = min(max(delay, result.retry_after), self.retry_max_delay)
-            attempt += 1
-            self.metrics.retries += 1
-            logger.warning("Повтор %s/%s для %s через %.2f с (%s)", attempt, self.max_retries, url, delay, result.error)
-            await asyncio.sleep(delay)
+        attempts = 0
 
-    async def _fetch_once(self, url: str) -> FetchResult:
-        """Одна попытка: семафоры → пауза RateLimiter → HTTP-запрос."""
+        async def attempt() -> tuple[int, str]:
+            nonlocal attempts
+            timeout = self._timeout_for(attempts)
+            attempts += 1
+            return await self._fetch_once(url, timeout)
+
+        started = time.perf_counter()
+        try:
+            status, content = await self.retry_strategy.execute_with_retry(attempt)
+        except CrawlerError as error:
+            result = FetchResult(
+                url=url,
+                status=error.status,
+                error=_describe(error),
+                error_type=type(error).__name__,
+                retryable=isinstance(error, self.retry_strategy.retry_on),
+                retry_after=error.retry_after,
+            )
+            result.attempts = attempts
+            result.elapsed = time.perf_counter() - started
+            self._save_error(url, error, attempts=attempts, elapsed=result.elapsed, message=result.error)
+            if self.circuit_breaker is not None:
+                # сайт «болен» только при временных и сетевых ошибках; 404 — ответ живого сервера
+                if isinstance(error, (TransientError, NetworkError)):
+                    self.circuit_breaker.record_failure(domain)
+                else:
+                    self.circuit_breaker.record_success(domain)
+        else:
+            result = FetchResult(url=url, content=content, status=status, attempts=attempts)
+            result.elapsed = time.perf_counter() - started
+            if self.circuit_breaker is not None:
+                self.circuit_breaker.record_success(domain)
+
+        self.metrics.retries += max(0, attempts - 1)
+        return result
+
+    async def fetch_or_raise(self, url: str) -> str:
+        """Одна попытка загрузки без повторов; при ошибке бросает TransientError / NetworkError / PermanentError.
+
+        Удобна для RetryStrategy: strategy.execute_with_retry(crawler.fetch_or_raise, url).
+        (fetch_url для этого не годится — он «проглатывает» ошибки и возвращает "".)
+        """
+        _, content = await self._fetch_once(url, self.timeout)
+        return content
+
+    async def _fetch_once(self, url: str, timeout: aiohttp.ClientTimeout) -> tuple[int, str]:
+        """Одна попытка: семафоры → пауза RateLimiter → HTTP-запрос → (статус, текст) или CrawlerError."""
         async with self.semaphore_manager.acquire(url):
             # лимитер внутри семафора: иначе запросы, долго ждавшие слот, стартовали бы пачкой
             wait_started = time.perf_counter()
@@ -399,44 +567,24 @@ class AsyncCrawler:
             self.metrics.wait_time += time.perf_counter() - wait_started
 
             started = time.perf_counter()
-            result = FetchResult(url=url)
             try:
                 session = await self._get_session()
                 logger.debug("Начало загрузки: %s", url)
                 self.metrics.requests += 1
                 # timeout передаём в запрос, чтобы изменение self.timeout действовало и на открытую сессию
-                async with session.get(url, timeout=self.timeout) as response:
-                    result.status = response.status
+                async with session.get(url, timeout=timeout) as response:
                     response.raise_for_status()
-                    result.content = await response.text()
+                    content = await response.text()
                     logger.debug("Успешно загружено: %s (статус %s)", url, response.status)
-
-            except aiohttp.ClientResponseError as error:
-                result.error = f"HTTP {error.status}"
-                result.retryable = error.status in RETRY_STATUSES
-                result.retry_after = _parse_retry_after(error.headers)
-                logger.warning("HTTP ошибка для %s: статус %s", url, error.status)
-            except asyncio.TimeoutError:
-                result.error = "Timeout"
-                result.retryable = True
-                logger.warning("Таймаут при загрузке %s", url)
-            except aiohttp.ClientConnectionError as error:  # отказ в соединении, обрыв, сервер закрыл сокет
-                result.error = f"{type(error).__name__}: {error}"
-                result.retryable = True
-                logger.warning("Сетевая ошибка для %s: %s: %s", url, type(error).__name__, error)
-            except aiohttp.ClientError as error:  # битый URL и прочее — повтор не поможет
-                result.error = f"{type(error).__name__}: {error}"
-                logger.warning("Ошибка запроса для %s: %s: %s", url, type(error).__name__, error)
-            except Exception as error:  # например, не удалось декодировать ответ
-                result.error = f"{type(error).__name__}: {error}"
-                logger.error("Непредвиденная ошибка для %s: %s: %s", url, type(error).__name__, error)
+                    return response.status, content
+            except Exception as error:  # CancelledError — не Exception, отмена пролетает мимо
+                crawler_error = classify_exception(error, url)
+                if isinstance(error, aiohttp.ClientResponseError):
+                    crawler_error.retry_after = _parse_retry_after(error.headers)
+                logger.debug("Попытка загрузки %s не удалась: %s", url, _describe_exception(error))
+                raise crawler_error from error
             finally:
-                result.elapsed = time.perf_counter() - started
-                self.metrics.response_time += result.elapsed
-
-            if not result.ok:
-                result.content = ""
-            return result
+                self.metrics.response_time += time.perf_counter() - started
 
     async def fetch_url(self, url: str) -> str:
         """Загружает страницу; при любой ошибке возвращает пустую строку."""
@@ -491,3 +639,17 @@ def _parse_retry_after(headers) -> Optional[float]:
     except (TypeError, ValueError):
         return None
     return seconds if seconds >= 0 else None
+
+
+def _describe_exception(error: BaseException) -> str:
+    """Короткий текст исходной ошибки: "HTTP 404", "Timeout", "ClientConnectorError: …"."""
+    if isinstance(error, aiohttp.ClientResponseError):
+        return f"HTTP {error.status}"
+    if isinstance(error, asyncio.TimeoutError):
+        return "Timeout"
+    return f"{type(error).__name__}: {error}"
+
+
+def _describe(error: CrawlerError) -> str:
+    """Текст для FetchResult.error и failed_urls: по исходной ошибке aiohttp, если она есть (raise … from …)."""
+    return _describe_exception(error.__cause__) if error.__cause__ is not None else str(error)

@@ -350,19 +350,20 @@ async def test_invalid_url_not_retried(make_crawler):
 
 
 async def test_backoff_delays_used(make_crawler, site, monkeypatch):
-    """Перед повтором N ждём backoff_delay(N-1, base, max): 1-й повтор — attempt=0, 2-й — attempt=1."""
+    """С дня 5 паузы считает RetryStrategy: перед повтором N — get_delay(N-1, ошибка)."""
+    crawler = make_crawler(max_retries=2, retry_base_delay=0.5, retry_max_delay=8)
+    real_get_delay = crawler.retry_strategy.get_delay
     calls = []
 
-    def spy(attempt, base, max_delay):
-        calls.append((attempt, base, max_delay))
+    def spy(attempt, error=None):
+        calls.append((attempt, real_get_delay(attempt, error)))
         return 0.0
 
-    monkeypatch.setattr("async_crawler.backoff_delay", spy)
+    monkeypatch.setattr(crawler.retry_strategy, "get_delay", spy)
     site.statuses["/flaky"] = [503]
-    crawler = make_crawler(max_retries=2, retry_base_delay=0.5, retry_max_delay=8)
     await crawler.fetch(site.url("/flaky"))
 
-    assert calls == [(0, 0.5, 8), (1, 0.5, 8)]
+    assert calls == [(0, 0.5), (1, 1.0)]  # base 0.5, удвоение, max 8
 
 
 async def test_backoff_pause_is_real(make_crawler, site):
